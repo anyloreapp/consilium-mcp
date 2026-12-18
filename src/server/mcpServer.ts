@@ -1,3 +1,8 @@
+import { createReviewAuthorization, reviewLanguage } from "./reviewAuthorization.js";
+import {
+  modelSchema, effortSchema, reviewModeSchema, providerIdentifierSchema, councilSchema, selectionSchema,
+} from "../reviewSchemas.js";
+import { formatReviewSummary } from "../reviewSummary.js";
 import fs from "node:fs";
 import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -16,13 +21,6 @@ import { ConsiliumStateStore } from "./stateStore.js";
 
 export const CONSILIUM_PANEL_RESOURCE_URI = "ui://consilium/panel.html";
 
-const providerIdentifierSchema = z.enum(["codex", "claude", "antigravity"]);
-const reviewModeSchema = z.enum([
-  "verify_conclusions",
-  "independent_opinion",
-  "git_diff",
-]);
-
 export function loadBundledUiHtmlContent(): string {
   const { bundledUiHtmlFilePath } = resolveConsiliumRuntimePaths(import.meta.url);
   try {
@@ -32,39 +30,43 @@ export function loadBundledUiHtmlContent(): string {
   }
 }
 
-function formatSingleReviewMarkdown(result: SingleReviewResult): string {
-  const statusHeading = result.succeeded ? "COMPLETED" : "FAILED";
-  const durationSeconds = (result.durationMilliseconds / 1000).toFixed(1);
-  const lines: string[] = [
-    `### Consilium MCP Review — ${result.provider.toUpperCase()} (${statusHeading})`,
-    `- **Model:** \`${result.resolvedModel}\` (requested: \`${result.requestedModel || "default"}\`)`,
-    `- **Effort:** \`${result.effort || "default"}\` | **Mode:** \`${result.mode}\` | **Duration:** ${durationSeconds}s`,
+function formatSingleReviewMarkdown(result: SingleReviewResult, language: string): string {
+  const lines = [
+    `### ${formatReviewSummary(result, language)}`,
+    `${result.mode} · ${(result.durationMilliseconds / 1000).toFixed(1)} s`,
   ];
-
+  if (result.reportedModel && result.resolvedModel !== result.reportedModel) {
+    lines.push(`${language === "ru" ? "Запрошенная модель" : "Requested model"} · ${result.resolvedModel}`);
+  }
   if (result.redactedSecretsCount > 0) {
-    lines.push(`- **Security:** masked ${result.redactedSecretsCount} secret value(s) before sending.`);
+    lines.push(language === "ru" ? `Скрыто значений · ${result.redactedSecretsCount}` : `Masked values · ${result.redactedSecretsCount}`);
   }
   if (result.diagnosticNotice) {
-    lines.push(`- **Diagnostics:** ${result.diagnosticNotice}`);
+    lines.push(`${language === "ru" ? "Диагностика" : "Diagnostics"} · ${result.diagnosticNotice}`);
   }
   lines.push("");
 
   if (result.succeeded) {
     lines.push(result.responseText);
   } else {
-    lines.push(`**Error:** ${result.errorMessage ?? "Unknown review execution error."}`);
+    lines.push(`${language === "ru" ? "Ошибка" : "Error"} · ${result.errorMessage ?? "Unknown review execution error."}`);
   }
   return lines.join("\n");
 }
 
-function formatCouncilReviewMarkdown(council: CouncilReviewResult): string {
+function formatCouncilReviewMarkdown(council: CouncilReviewResult, language: string): string {
   const totalSeconds = (council.totalDurationMilliseconds / 1000).toFixed(1);
+  const counted = council.results.filter((item) => item.tokenUsage);
+  const total = counted.reduce((sum, item) => sum + item.tokenUsage!.inputTokens + item.tokenUsage!.outputTokens, 0);
+  const approximate = counted.some((item) => item.tokenUsage?.source === "estimated");
   const sections: string[] = [
-    `## Consilium MCP Parallel Council (${council.results.length} Reviewers, ${totalSeconds}s total)`,
+    `## Consilium MCP · ${council.results.length} · ${totalSeconds} s`,
+    language === "en" ? (counted.length ? `Total for ${counted.length}/${council.results.length} · ${approximate ? "≈" : ""}${total} tokens` : "Usage unknown") :
+    counted.length ? `Сумма по ${counted.length} из ${council.results.length} · ${approximate ? "≈" : ""}${total} токенов` : "Расход неизвестен",
     "",
   ];
   for (const singleResult of council.results) {
-    sections.push(formatSingleReviewMarkdown(singleResult));
+    sections.push(formatSingleReviewMarkdown(singleResult, language));
     sections.push("\n---\n");
   }
   return sections.join("\n");
@@ -95,10 +97,19 @@ export function createConsiliumMcpServer(
   const stateStore = customRegistry?.getStateStore() ?? new ConsiliumStateStore();
   const registry = customRegistry ?? new ConsiliumProviderRegistry(stateStore);
 
+  const loadReviewState = (directory: string) => {
+    try {
+      return stateStore.loadState(fs.realpathSync(directory.trim()));
+    } catch {
+      // Сбой повторного чтения файла не должен превращать полученный ответ в ошибку.
+      return undefined;
+    }
+  };
+
   const server = new McpServer({
     name: "consilium-mcp",
     version: "0.1.0",
-  });
+  }, { instructions: "Always show review recipients, model, effort and token counts per reviewer in chat. Distinguish CLI usage from estimates. Never approve on behalf of the user or retry a declined review." });
 
   // Единый HTML-ресурс MCP App, одинаково работающий в Antigravity, Codex/ChatGPT и Claude Desktop
   server.registerResource(
@@ -185,7 +196,7 @@ export function createConsiliumMcpServer(
     {
       title: "Run Cross-Review",
       description:
-        "Send conclusions, an architecture plan, or code changes to another AI coding agent (Codex/ChatGPT, Claude, or Antigravity) in strictly enforced read-only mode for independent verification. If provider/model/effort are omitted, uses the user's active selection from the Consilium MCP panel.",
+        "Send conclusions, an architecture plan, or code changes to another AI coding agent (Codex/ChatGPT, Claude, or Antigravity) for independent verification after mandatory manual confirmation. Report the recipient, model and token counts from the result in chat. If provider/model/effort are omitted, uses the user's active selection from the Consilium MCP panel.",
       inputSchema: {
         brief: z
           .string()
@@ -199,12 +210,10 @@ export function createConsiliumMcpServer(
         provider: providerIdentifierSchema
           .optional()
           .describe("Target review provider ('codex', 'claude', or 'antigravity'). Omit to use panel selection."),
-        model: z
-          .string()
+        model: modelSchema
           .optional()
           .describe("Explicit model slug or display name (e.g., 'gpt-6.3-astra', 'opus', 'gemini-4-neon-xhigh')."),
-        effort: z
-          .string()
+        effort: effortSchema
           .optional()
           .describe("Reasoning effort level (e.g., 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')."),
         mode: reviewModeSchema
@@ -246,18 +255,18 @@ export function createConsiliumMcpServer(
           workingDirectoryPath: argumentsObject.workingDirectoryPath,
           timeoutSeconds: argumentsObject.timeoutSeconds,
         },
-        extra.signal,
+        await createReviewAuthorization(server, extra),
       );
 
-      const providers = await registry.listProviderStatuses(false);
-      const state = stateStore.loadState();
+      const providers = registry.getCachedStatuses();
+      const state = loadReviewState(argumentsObject.workingDirectoryPath);
 
       return {
         isError: !result.succeeded,
         content: [
           {
             type: "text",
-            text: formatSingleReviewMarkdown(result),
+            text: formatSingleReviewMarkdown(result, reviewLanguage(extra._meta)),
           },
         ],
         structuredContent: {
@@ -276,7 +285,7 @@ export function createConsiliumMcpServer(
     {
       title: "Run Parallel Council Review",
       description:
-        "Fan out a review brief in parallel to multiple AI reviewers (for example, Codex GPT-6.3-Astra + Claude Opus simultaneously) in read-only mode and return all independent verdicts.",
+        "Fan out a review brief in parallel to multiple AI reviewers (for example, Codex GPT-6.3-Astra + Claude Opus simultaneously) after one mandatory manual confirmation of all recipients. Report each recipient, model and token count in chat.",
       inputSchema: {
         brief: z
           .string()
@@ -285,15 +294,7 @@ export function createConsiliumMcpServer(
         workingDirectoryPath: z
           .string()
           .describe("Absolute path to the specific project directory."),
-        targets: z
-          .array(
-            z.object({
-              provider: providerIdentifierSchema,
-              model: z.string().default(""),
-              effort: z.string().default("medium"),
-            }),
-          )
-          .optional()
+        targets: councilSchema.optional()
           .describe("List of reviewers to query in parallel. Omit to use saved Council selection."),
         mode: reviewModeSchema.optional(),
         filePaths: z.array(z.string()).optional(),
@@ -318,11 +319,11 @@ export function createConsiliumMcpServer(
           workingDirectoryPath: argumentsObject.workingDirectoryPath,
           timeoutSeconds: argumentsObject.timeoutSeconds,
         },
-        extra.signal,
+        await createReviewAuthorization(server, extra),
       );
 
-      const providers = await registry.listProviderStatuses(false);
-      const state = stateStore.loadState();
+      const providers = registry.getCachedStatuses();
+      const state = loadReviewState(argumentsObject.workingDirectoryPath);
       const allFailed = councilResult.results.every((item) => !item.succeeded);
 
       return {
@@ -330,7 +331,7 @@ export function createConsiliumMcpServer(
         content: [
           {
             type: "text",
-            text: formatCouncilReviewMarkdown(councilResult),
+            text: formatCouncilReviewMarkdown(councilResult, reviewLanguage(extra._meta)),
           },
         ],
         structuredContent: {
@@ -361,7 +362,12 @@ export function createConsiliumMcpServer(
         content: [
           {
             type: "text",
-            text: JSON.stringify({ activeState: state, providers }, null, 2),
+            text: JSON.stringify({
+              activeReviewer: state.activeReviewer, councilReviewers: state.councilReviewers,
+              reviewerPreferences: state.reviewerPreferences,
+              selectionMode: state.selectionMode, preferredReviewMode: state.preferredReviewMode,
+              providers: providers.map(({ executablePath, ...report }) => report),
+            }, null, 2),
           },
         ],
       };
@@ -377,22 +383,25 @@ export function createConsiliumMcpServer(
         "Save the default target provider, model, reasoning effort, or review mode used across Consilium MCP.",
       inputSchema: {
         provider: providerIdentifierSchema,
-        model: z.string().default(""),
-        effort: z.string().default("medium"),
+        model: modelSchema.optional(),
+        effort: effortSchema.optional(),
         mode: reviewModeSchema.optional(),
       },
     },
     async (argumentsObject) => {
-      const updated = stateStore.updateState((current) => ({
-        ...current,
-        selectionMode: "single",
-        activeReviewer: {
-          provider: argumentsObject.provider,
-          model: argumentsObject.model,
-          effort: argumentsObject.effort,
-        },
-        preferredReviewMode: argumentsObject.mode ?? current.preferredReviewMode,
-      }));
+      await registry.checkReviewerAccess(argumentsObject.provider);
+      const updated = await stateStore.updateState((current) => {
+        const { provider } = argumentsObject;
+        const saved = current.reviewerPreferences.find((reviewer) => reviewer.provider === provider);
+        const model = argumentsObject.model ?? saved?.model ?? "";
+        const effort = argumentsObject.effort ?? (model === saved?.model ? saved.effort : "");
+        return {
+          ...current,
+          selectionMode: "single",
+          activeReviewer: { provider, model, effort },
+          preferredReviewMode: argumentsObject.mode ?? current.preferredReviewMode,
+        };
+      });
 
       return {
         content: [
@@ -431,43 +440,14 @@ export function createConsiliumMcpServer(
     "app_save_selection",
     {
       title: "Save UI Selection",
-      inputSchema: {
-        selectionMode: z.enum(["single", "council"]),
-        activeReviewer: z.object({
-          provider: providerIdentifierSchema,
-          model: z.string(),
-          effort: z.string(),
-        }),
-        councilReviewers: z.array(
-          z.object({
-            provider: providerIdentifierSchema,
-            model: z.string(),
-            effort: z.string(),
-          }),
-        ),
-        preferredReviewMode: reviewModeSchema,
-        redactSecrets: z.boolean().optional(),
-      },
+      inputSchema: selectionSchema,
       _meta: {
         ui: { visibility: ["app"] },
       },
     },
     async (argumentsObject) => {
-      const updatedState = stateStore.updateState((current) => ({
-        ...current,
-        selectionMode: argumentsObject.selectionMode,
-        activeReviewer: argumentsObject.activeReviewer,
-        councilReviewers:
-          argumentsObject.councilReviewers.length > 0
-            ? argumentsObject.councilReviewers
-            : current.councilReviewers,
-        preferredReviewMode: argumentsObject.preferredReviewMode,
-        redactSecrets:
-          argumentsObject.redactSecrets !== undefined
-            ? argumentsObject.redactSecrets
-            : current.redactSecrets,
-      }));
-      const providers = await registry.listProviderStatuses(false);
+      const updatedState = await registry.savePanelSelection(argumentsObject);
+      const providers = registry.getCachedStatuses();
 
       return {
         content: [{ type: "text", text: "saved" }],

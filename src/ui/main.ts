@@ -1,644 +1,444 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostFonts,
-  applyHostStyleVariables,
-} from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import type {
-  CouncilReviewResult,
-  ModelDescriptor,
-  PersistedConsiliumState,
-  ProviderIdentifier,
-  ProviderStatusReport,
-  ReviewerSelection,
-  ReviewMode,
-  SingleReviewResult,
+  CouncilReviewResult, PersistedConsiliumState, ProviderStatusReport,
+  ReviewerSelection, ReviewMode, SingleReviewResult,
 } from "../types.js";
+import { formatReviewSummary } from "../reviewSummary.js";
+import { shareReviewerPreferences } from "../reviewerPreferences.js";
+import { isSelectionBlocked, providerStatusLabel, selectableReviewers } from "../reviewerAvailability.js";
+import { translate, setLanguage } from "./translations.js";
 
 interface DashboardPayload {
-  viewType: "panel" | "single_result" | "council_result";
   providers?: ProviderStatusReport[];
   state?: PersistedConsiliumState;
   result?: SingleReviewResult;
   councilResult?: CouncilReviewResult;
 }
 
-const isEmbeddedInMcpHost = window.parent !== window;
-let mcpApplication: App | null = null;
-let supportsUpdateModelContext = false;
-let supportsSendMessage = false;
+const element = <ElementType extends HTMLElement = HTMLElement>(identifier: string) =>
+  document.getElementById(identifier) as ElementType;
+const select = (identifier: string) => element<HTMLSelectElement>(identifier);
+const providerNames = { codex: "OpenAI Codex", claude: "Claude Code", antigravity: "Antigravity" };
+const application = window.parent !== window ? new App({ name: "Consilium MCP", version: "0.1.0" }, {}) : null;
+let providers: ProviderStatusReport[] = [];
+let state: PersistedConsiliumState | undefined;
+let supportsReviewerPreferences = false;
+let results: SingleReviewResult[] = [];
+let selectedResult = 0;
+let revision = 0;
+let pendingSave = Promise.resolve();
+let saveStatus = "scanning";
 
-let currentProviders: ProviderStatusReport[] = [];
-let currentState: PersistedConsiliumState | null = null;
-let activeCouncilTabIndex = 0;
-
-function getElement<ElementType extends HTMLElement>(identifier: string): ElementType {
-  const found = document.getElementById(identifier);
-  if (!found) {
-    throw new Error(`Missing UI element #${identifier}`);
-  }
-  return found as ElementType;
+function selectedTargets(): ReviewerSelection[] {
+  if (!state) return [];
+  return selectableReviewers(state.selectionMode === "council" ? state.councilReviewers : [state.activeReviewer], providers);
 }
 
-function setSaveStatus(text: string): void {
-  getElement<HTMLSpanElement>("save-indicator").textContent = text;
+function selectionNotice(): string {
+  if (!state || !providers.length) return "";
+  const available = providers.filter((report) => !isSelectionBlocked(report)).length;
+  if (!available) return "noneAvailable";
+  const count = selectedTargets().length;
+  if (state.selectionMode === "single") return count ? "" : "needSingle";
+  if (available < 2) return "insufficient";
+  return count < 2 ? "needCouncil" : "";
 }
 
-function statusBadgeClass(status: ProviderStatusReport["availabilityStatus"]): string {
-  if (status === "ready") return "pill-badge ready";
-  if (status === "authentication_required" || status === "network_blocked") return "pill-badge warn";
-  return "pill-badge error";
-}
-
-function statusBadgeLabel(status: ProviderStatusReport["availabilityStatus"]): string {
-  switch (status) {
-    case "ready":
-      return "● Ready";
-    case "authentication_required":
-      return "◐ Sign-in Needed";
-    case "network_blocked":
-      return "◐ Network / Location";
-    case "not_installed":
-      return "○ Not Installed";
-    default:
-      return "✕ Error";
-  }
-}
-
-function findProviderReport(provider: ProviderIdentifier): ProviderStatusReport | undefined {
-  return currentProviders.find((item) => item.provider === provider);
-}
-
-function findModelDescriptor(
-  providerReport: ProviderStatusReport | undefined,
-  modelSlug: string,
-): ModelDescriptor | undefined {
-  if (!providerReport) return undefined;
-  return (
-    providerReport.models.find((item) => item.slug === modelSlug) ?? providerReport.models[0]
-  );
-}
-
-function renderSingleSelectors(): void {
-  if (!currentState) return;
-  const providerSelect = getElement<HTMLSelectElement>("provider-select");
-  const modelSelect = getElement<HTMLSelectElement>("model-select");
-  const effortSelect = getElement<HTMLSelectElement>("effort-select");
-  const healthHint = getElement<HTMLDivElement>("provider-health-hint");
-
-  providerSelect.innerHTML = "";
-  for (const report of currentProviders) {
-    const option = document.createElement("option");
-    option.value = report.provider;
-    const prefix = report.availabilityStatus === "ready" ? "●" : "○";
-    option.textContent = `${prefix} ${report.displayName}`;
-    providerSelect.appendChild(option);
-  }
-
-  const selectedProvider = currentState.activeReviewer.provider;
-  providerSelect.value = selectedProvider;
-  const providerReport = findProviderReport(selectedProvider) ?? currentProviders[0];
-  healthHint.textContent = providerReport ? providerReport.statusMessage : "";
-
-  modelSelect.innerHTML = "";
-  const defaultOption = document.createElement("option");
-  defaultOption.value = "";
-  defaultOption.textContent = providerReport?.configuredDefaultModel
-    ? `Default (${providerReport.configuredDefaultModel})`
-    : "Provider Default";
-  modelSelect.appendChild(defaultOption);
-
-  for (const model of providerReport?.models ?? []) {
-    const option = document.createElement("option");
-    option.value = model.slug;
-    option.textContent = `${model.displayName} (${model.slug})`;
-    modelSelect.appendChild(option);
-  }
-  modelSelect.value = currentState.activeReviewer.model;
-
-  const effectiveModelSlug =
-    currentState.activeReviewer.model || providerReport?.configuredDefaultModel || "";
-  const descriptor = findModelDescriptor(providerReport, effectiveModelSlug);
-  const supportedEfforts = descriptor?.supportedEfforts ?? [];
-
-  effortSelect.innerHTML = "";
-  if (supportedEfforts.length === 0) {
-    const fixedOption = document.createElement("option");
-    fixedOption.value = "";
-    fixedOption.textContent = "Pre-configured by model";
-    effortSelect.appendChild(fixedOption);
-    effortSelect.disabled = true;
-  } else {
-    effortSelect.disabled = false;
-    for (const effort of supportedEfforts) {
-      const option = document.createElement("option");
-      option.value = effort;
-      option.textContent = effort.toUpperCase();
-      effortSelect.appendChild(option);
-    }
-    const desiredEffort = supportedEfforts.includes(currentState.activeReviewer.effort)
-      ? currentState.activeReviewer.effort
-      : descriptor?.defaultEffort || supportedEfforts[0] || "";
-    effortSelect.value = desiredEffort;
+function status(key: string): void {
+  saveStatus = key;
+  const indicator = element("save-indicator");
+  indicator.textContent = translate(key);
+  indicator.classList.toggle("error", ["failed", "saveFailed", "minimum"].includes(key));
+  const notice = selectionNotice();
+  element("selection-notice").hidden = !notice;
+  element("selection-notice").textContent = translate(notice);
+  for (const identifier of ["run-now-button", "attach-pill-button"]) {
+    element<HTMLButtonElement>(identifier).disabled = !state || !providers.length || Boolean(notice)
+      || ["saving", "saveFailed", "scanning", "failed"].includes(key);
   }
 }
 
-function renderCouncilSelectors(): void {
-  if (!currentState) return;
-  const container = getElement<HTMLDivElement>("council-selector-panel");
-  container.innerHTML = "";
+function createText(tag: string, text: string, className = ""): HTMLElement {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  item.className = className;
+  return item;
+}
 
-  for (const report of currentProviders) {
-    const existingTarget = currentState.councilReviewers.find(
-      (item) => item.provider === report.provider,
-    );
-    const isChecked = Boolean(existingTarget);
-    const currentModel = existingTarget?.model ?? report.configuredDefaultModel ?? "";
-    const currentEffort = existingTarget?.effort ?? "medium";
-
-    const row = document.createElement("div");
-    row.className = "council-row";
-
-    const checkLabel = document.createElement("label");
-    checkLabel.className = "council-check";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = isChecked;
-    const titleSpan = document.createElement("span");
-    titleSpan.textContent = report.displayName.replace("OpenAI ", "").replace("Anthropic ", "").replace("Google ", "");
-    checkLabel.append(checkbox, titleSpan);
-
-    const modelSelect = document.createElement("select");
-    for (const model of report.models) {
-      const option = document.createElement("option");
-      option.value = model.slug;
-      option.textContent = model.displayName;
-      modelSelect.appendChild(option);
-    }
-    if (currentModel && report.models.some((item) => item.slug === currentModel)) {
-      modelSelect.value = currentModel;
-    }
-
-    const effortSelect = document.createElement("select");
-    const descriptor = findModelDescriptor(report, modelSelect.value);
-    const efforts = descriptor?.supportedEfforts ?? [];
-    if (efforts.length === 0) {
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = "Built-in";
-      effortSelect.appendChild(option);
-      effortSelect.disabled = true;
-    } else {
-      for (const effort of efforts) {
-        const option = document.createElement("option");
-        option.value = effort;
-        option.textContent = effort.toUpperCase();
-        effortSelect.appendChild(option);
-      }
-      effortSelect.value = efforts.includes(currentEffort) ? currentEffort : efforts[0] ?? "medium";
-    }
-
-    const syncCouncilChange = (): void => {
-      if (!currentState) return;
-      const updatedTargets: ReviewerSelection[] = [];
-      const allRows = container.querySelectorAll<HTMLDivElement>(".council-row");
-      allRows.forEach((rowElement, rowIndex) => {
-        const providerReport = currentProviders[rowIndex];
-        if (!providerReport) return;
-        const rowCheckbox = rowElement.querySelector<HTMLInputElement>('input[type="checkbox"]');
-        const selects = rowElement.querySelectorAll<HTMLSelectElement>("select");
-        if (rowCheckbox?.checked) {
-          updatedTargets.push({
-            provider: providerReport.provider,
-            model: selects[0]?.value ?? "",
-            effort: selects[1]?.value ?? "",
-          });
-        }
-      });
-      if (updatedTargets.length === 0) {
-        checkbox.checked = true;
-        return;
-      }
-      currentState.councilReviewers = updatedTargets;
-      void persistSelectionToServer();
-    };
-
-    checkbox.addEventListener("change", syncCouncilChange);
-    modelSelect.addEventListener("change", () => {
-      syncCouncilChange();
-      renderCouncilSelectors();
+async function request(action: "state" | "save" | "refresh", selection?: Record<string, unknown>): Promise<DashboardPayload> {
+  if (application) {
+    const response = await application.callServerTool({
+      name: action === "save" ? "app_save_selection" : "app_get_dashboard_state",
+      arguments: selection ?? { refresh: action === "refresh" },
     });
-    effortSelect.addEventListener("change", syncCouncilChange);
-
-    row.append(checkLabel, modelSelect, effortSelect);
-    container.appendChild(row);
+    if (response.isError || !(response.structuredContent as DashboardPayload | undefined)?.state) throw new Error("Missing state");
+    return response.structuredContent as DashboardPayload;
   }
+  const response = await fetch("/api/" + action, {
+    method: action === "state" ? "GET" : "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Consilium-Session": document.querySelector<HTMLMetaElement>('meta[name="consilium-session"]')?.content ?? "",
+    },
+    body: selection ? JSON.stringify(selection) : undefined,
+  });
+  if (!response.ok) throw new Error("HTTP request failed");
+  const payload = await response.json() as DashboardPayload;
+  if (!payload.state) throw new Error("Missing state");
+  return payload;
 }
 
-function renderProvidersCards(): void {
-  const grid = getElement<HTMLDivElement>("providers-cards");
-  grid.innerHTML = "";
-
-  for (const report of currentProviders) {
-    const card = document.createElement("div");
-    card.className = "provider-card";
-
-    const header = document.createElement("div");
-    header.className = "provider-card-header";
-    const nameSpan = document.createElement("span");
-    nameSpan.textContent = report.displayName;
-    const badge = document.createElement("span");
-    badge.className = statusBadgeClass(report.availabilityStatus);
-    badge.textContent = statusBadgeLabel(report.availabilityStatus);
-    header.append(nameSpan, badge);
-
-    const meta = document.createElement("div");
-    meta.className = "provider-meta";
-    meta.textContent = report.statusMessage;
-
-    card.append(header, meta);
-
-    if (report.availabilityStatus !== "ready" && report.installHintCommand) {
-      const codeBlock = document.createElement("div");
-      codeBlock.className = "provider-code";
-      codeBlock.textContent = report.installHintCommand;
-      card.appendChild(codeBlock);
+function save(): void {
+  if (!state) return;
+  const currentRevision = ++revision;
+  const { selectionMode, activeReviewer, councilReviewers, preferredReviewMode, redactSecrets } = state;
+  const selection = structuredClone({
+    selectionMode, activeReviewer, councilReviewers, preferredReviewMode, redactSecrets,
+    ...(supportsReviewerPreferences ? { reviewerPreferences: state.reviewerPreferences } : {}),
+  });
+  status("saving");
+  // Последовательная отправка защищает файл, а номер версии защищает индикатор от поздних ответов.
+  pendingSave = pendingSave.then(async () => {
+    if (revision !== currentRevision) return;
+    try {
+      await request("save", selection);
+      if (revision === currentRevision) status("saved");
+    } catch {
+      if (revision === currentRevision) status("saveFailed");
     }
-
-    grid.appendChild(card);
-  }
+  });
 }
 
-function renderHistory(): void {
-  const section = getElement<HTMLElement>("history-section");
-  const list = getElement<HTMLDivElement>("history-list");
-  const entries = currentState?.recentHistory ?? [];
-  if (entries.length === 0) {
-    section.classList.add("hidden");
-    return;
+function fillSelection(
+  reviewer: ReviewerSelection, modelSelect: HTMLSelectElement, effortSelect: HTMLSelectElement,
+  changed: () => void,
+): void {
+  const report = providers.find((candidate) => candidate.provider === reviewer.provider);
+  const models = report?.models ?? [];
+  const fallback = report?.configuredDefaultModel || models[0]?.slug;
+  const descriptor = models.find((model) => model.slug === (reviewer.model || fallback));
+  const name = providerNames[reviewer.provider];
+  modelSelect.setAttribute("aria-label", name + " · " + translate("model"));
+  effortSelect.setAttribute("aria-label", name + " · " + translate("effort"));
+  const options = models.map((model) => new Option(model.displayName, model.slug));
+  if (reviewer.model && !models.some((model) => model.slug === reviewer.model)) {
+    options.push(new Option(reviewer.model, reviewer.model));
   }
-
-  section.classList.remove("hidden");
-  list.innerHTML = "";
-
-  for (const entry of entries.slice(0, 5)) {
-    const row = document.createElement("div");
-    row.className = "history-item";
-
-    const left = document.createElement("span");
-    const icon = entry.succeeded ? "✓" : "✕";
-    left.textContent = `${icon} ${entry.provider.toUpperCase()} · ${entry.resolvedModel} (${entry.effort || "default"})`;
-
-    const right = document.createElement("span");
-    right.className = "provider-meta";
-    right.textContent = `${(entry.durationMilliseconds / 1000).toFixed(1)}s`;
-
-    row.append(left, right);
-    list.appendChild(row);
+  if (reviewer.provider !== "antigravity") {
+    // Пустое значение сохраняет автоматический выбор, а в списке модель показываем один раз.
+    const automatic = new Option(reviewer.model ? translate("default")
+      : descriptor?.displayName || fallback || translate("default"), "");
+    automatic.hidden = !reviewer.model && Boolean(descriptor);
+    options.unshift(automatic);
+  } else if (!reviewer.model) {
+    reviewer.model = fallback ?? "";
   }
-}
-
-function renderResultBanner(payload: DashboardPayload): void {
-  const banner = getElement<HTMLElement>("result-banner");
-  if (payload.viewType === "single_result" && payload.result) {
-    banner.classList.remove("hidden");
-    banner.innerHTML = "";
-
-    const header = document.createElement("div");
-    header.className = "result-header";
-
-    const title = document.createElement("div");
-    title.className = "result-title";
-    title.textContent = `${payload.result.provider.toUpperCase()} · ${payload.result.resolvedModel} (${payload.result.effort || "default"})`;
-
-    const badge = document.createElement("span");
-    badge.className = payload.result.succeeded ? "pill-badge ready" : "pill-badge error";
-    badge.textContent = payload.result.succeeded
-      ? `Completed in ${(payload.result.durationMilliseconds / 1000).toFixed(1)}s`
-      : "Failed";
-
-    header.append(title, badge);
-
-    const body = document.createElement("div");
-    body.className = "result-body";
-    body.textContent = payload.result.succeeded
-      ? payload.result.responseText
-      : payload.result.errorMessage ?? "Review failed.";
-
-    banner.append(header, body);
-    return;
-  }
-
-  if (payload.viewType === "council_result" && payload.councilResult) {
-    const results = payload.councilResult.results;
-    banner.classList.remove("hidden");
-    banner.innerHTML = "";
-
-    const header = document.createElement("div");
-    header.className = "result-header";
-    const title = document.createElement("div");
-    title.className = "result-title";
-    title.textContent = `Parallel Council Verdict (${results.length} models · ${(payload.councilResult.totalDurationMilliseconds / 1000).toFixed(1)}s)`;
-    header.appendChild(title);
-
-    const tabs = document.createElement("div");
-    tabs.className = "council-tabs";
-    results.forEach((single, index) => {
-      const tabButton = document.createElement("button");
-      tabButton.type = "button";
-      tabButton.className =
-        index === activeCouncilTabIndex ? "secondary-button" : "ghost-button";
-      tabButton.textContent = `${single.succeeded ? "✓" : "✕"} ${single.provider}: ${single.resolvedModel}`;
-      tabButton.addEventListener("click", () => {
-        activeCouncilTabIndex = index;
-        renderResultBanner(payload);
-      });
-      tabs.appendChild(tabButton);
-    });
-
-    const selected = results[activeCouncilTabIndex] ?? results[0];
-    const body = document.createElement("div");
-    body.className = "result-body";
-    body.textContent = selected
-      ? selected.succeeded
-        ? selected.responseText
-        : selected.errorMessage ?? "Failed"
-      : "";
-
-    banner.append(header, tabs, body);
-    return;
-  }
-}
-
-function renderAll(payload?: DashboardPayload): void {
-  if (payload?.providers) currentProviders = payload.providers;
-  if (payload?.state) currentState = payload.state;
-  if (!currentState) return;
-
-  const isCouncil = currentState.selectionMode === "council";
-  getElement<HTMLButtonElement>("tab-single").classList.toggle("active", !isCouncil);
-  getElement<HTMLButtonElement>("tab-council").classList.toggle("active", isCouncil);
-  getElement<HTMLDivElement>("single-selector-panel").classList.toggle("hidden", isCouncil);
-  getElement<HTMLDivElement>("council-selector-panel").classList.toggle("hidden", !isCouncil);
-
-  getElement<HTMLSelectElement>("mode-select").value = currentState.preferredReviewMode;
-  getElement<HTMLInputElement>("redact-checkbox").checked = currentState.redactSecrets;
-
-  renderSingleSelectors();
-  renderCouncilSelectors();
-  renderProvidersCards();
-  renderHistory();
-  if (payload) {
-    renderResultBanner(payload);
-  }
-}
-
-function buildCurrentSummaryLabel(): string {
-  if (!currentState) return "Consilium MCP";
-  if (currentState.selectionMode === "council") {
-    const items = currentState.councilReviewers.map(
-      (item) => `${item.provider}:${item.model || "default"}`,
-    );
-    return `Consilium MCP Council (${items.join(" + ")})`;
-  }
-  const providerReport = findProviderReport(currentState.activeReviewer.provider);
-  const modelLabel =
-    currentState.activeReviewer.model || providerReport?.configuredDefaultModel || "default";
-  const effortSuffix = currentState.activeReviewer.effort
-    ? ` · ${currentState.activeReviewer.effort}`
-    : "";
-  return `Review: ${modelLabel}${effortSuffix}`;
-}
-
-async function persistSelectionToServer(): Promise<void> {
-  if (!currentState) return;
-  setSaveStatus("Saving…");
-
-  const selectionPayload = {
-    selectionMode: currentState.selectionMode,
-    activeReviewer: currentState.activeReviewer,
-    councilReviewers: currentState.councilReviewers,
-    preferredReviewMode: currentState.preferredReviewMode,
-    redactSecrets: currentState.redactSecrets,
+  modelSelect.replaceChildren(...options);
+  modelSelect.value = reviewer.model;
+  modelSelect.title = modelSelect.selectedOptions[0]?.textContent ?? "";
+  const efforts = descriptor?.supportedEfforts ?? [];
+  effortSelect.replaceChildren(...efforts.map((effort) => new Option(translate(effort), effort)));
+  effortSelect.disabled = efforts.length === 0;
+  if (!efforts.length) effortSelect.add(new Option(translate("builtIn"), ""));
+  effortSelect.value = efforts.includes(reviewer.effort) ? reviewer.effort : descriptor?.defaultEffort || efforts[0] || "";
+  modelSelect.onchange = () => {
+    reviewer.model = modelSelect.value;
+    reviewer.effort = "";
+    fillSelection(reviewer, modelSelect, effortSelect, changed);
+    reviewer.effort = effortSelect.value;
+    changed();
   };
+  effortSelect.onchange = () => {
+    reviewer.effort = effortSelect.value;
+    changed();
+  };
+}
 
-  try {
-    if (mcpApplication) {
-      const toolResult = await mcpApplication.callServerTool({
-        name: "app_save_selection",
-        arguments: selectionPayload,
-      });
-      const structured = toolResult.structuredContent as DashboardPayload | undefined;
-      if (structured?.state) {
-        currentState = structured.state;
-      }
+function updateReviewerCount(): void {
+  if (!state) return;
+  element("tab-council").title = translate("selected")
+    .replace("{selected}", String(selectableReviewers(state.councilReviewers, providers).length))
+    .replace("{total}", String(Object.keys(providerNames).length));
+}
+
+function renderSelectors(): void {
+  if (!state) return;
+  const council = state.selectionMode === "council";
+  element("reviewers").setAttribute("aria-labelledby", "tab-" + state.selectionMode);
+  element("tab-council").setAttribute("aria-pressed", String(council));
+  element("tab-single").setAttribute("aria-pressed", String(!council));
+  updateReviewerCount();
+  select("mode-select").value = state.preferredReviewMode;
+  element<HTMLInputElement>("redact-checkbox").checked = state.redactSecrets;
+  renderProviders();
+}
+
+function synchronizeReviewerFields(): void {
+  // Смена радиокнопки не вызывает change у предыдущего участника.
+  for (const row of element("provider-rows").querySelectorAll(".provider")) {
+    const selected = row.querySelector("input:enabled:checked");
+    const [model, effort] = row.querySelectorAll("select");
+    if (!model || !effort) continue;
+    model.disabled = !selected;
+    effort.disabled = !selected || !effort.value;
+  }
+}
+
+function appendReviewerControls(
+  row: HTMLTableRowElement, provider: HTMLTableCellElement, report: ProviderStatusReport,
+): void {
+  if (!state) return;
+  const council = state.selectionMode === "council";
+  let reviewer = state.reviewerPreferences.find((item) => item.provider === report.provider);
+  if (!reviewer) {
+    reviewer = { provider: report.provider, model: "", effort: "" };
+    state.reviewerPreferences.push(reviewer);
+  }
+  const label = document.createElement("label");
+  const choice = document.createElement("input");
+  choice.type = council ? "checkbox" : "radio";
+  choice.name = "reviewer";
+  choice.value = report.provider;
+  choice.disabled = isSelectionBlocked(report);
+  choice.checked = selectedTargets().some((item) => item.provider === report.provider);
+  if (choice.disabled) label.title = translate(providerStatusLabel(report));
+  choice.setAttribute("aria-describedby", "status-" + report.provider);
+  label.append(choice, providerNames[report.provider]);
+  const model = document.createElement("select");
+  const effort = document.createElement("select");
+  fillSelection(reviewer, model, effort, save);
+  choice.onchange = () => {
+    if (!state || choice.disabled) return;
+    if (council && !choice.checked && selectedTargets().length <= 2) {
+      choice.checked = true;
+      status("minimum");
+      return;
+    }
+    if (choice.checked) {
+      if (council) {
+        const next = [...selectedTargets(), reviewer];
+        if (next.length >= 2) state.councilReviewers = next;
+        else state.councilReviewers.push(reviewer);
+      } else state.activeReviewer = reviewer;
     } else {
-      const response = await fetch("/api/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(selectionPayload),
-      });
-      const json = (await response.json()) as DashboardPayload;
-      if (json.state) currentState = json.state;
+      state.councilReviewers = state.councilReviewers.filter((target) => target.provider !== report.provider);
     }
-    setSaveStatus("Saved ✓");
-  } catch {
-    setSaveStatus("Save failed");
+    synchronizeReviewerFields();
+    updateReviewerCount();
+    save();
+  };
+  provider.append(label);
+  for (const [field, control] of [["model", model], ["effort", effort]] as const) {
+    const fieldLabel = document.createElement("label");
+    fieldLabel.append(createText("span", translate(field)), control);
+    row.insertCell().append(fieldLabel);
   }
 }
 
-async function refreshProviders(): Promise<void> {
-  setSaveStatus("Scanning…");
-  try {
-    if (mcpApplication) {
-      const toolResult = await mcpApplication.callServerTool({
-        name: "app_get_dashboard_state",
-        arguments: { refresh: true },
-      });
-      renderAll(toolResult.structuredContent as DashboardPayload);
+function renderProviders(): void {
+  const container = element<HTMLTableSectionElement>("provider-rows");
+  container.replaceChildren();
+  for (const report of providers) {
+    const row = document.createElement("tr");
+    row.className = "provider";
+    const availability = report.availabilityStatus;
+    const label = providerStatusLabel(report);
+    const name = providerNames[report.provider];
+    const heading = document.createElement("th");
+    heading.scope = "row";
+    row.append(heading);
+    const connection = report.executionBridge === "unavailable" ? "—"
+      : report.wslDistributionName ? "WSL · " + report.wslDistributionName : translate("native");
+    appendReviewerControls(row, heading, report);
+    const statusCell = row.insertCell();
+    statusCell.id = "status-" + report.provider;
+    const tone = availability === "ready" ? "ready" : availability === "error" ? "error" : "warn";
+    statusCell.append(createText("span", translate(label), "status " + tone));
+    const action = row.insertCell();
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "details-toggle";
+    toggle.title = translate("details") + " · " + name;
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", "false");
+    action.append(toggle);
+    const expansion = document.createElement("tr");
+    expansion.id = "details-" + report.provider;
+    expansion.hidden = true;
+    expansion.className = "provider-details";
+    toggle.setAttribute("aria-controls", expansion.id);
+    toggle.onclick = () => {
+      expansion.hidden = !expansion.hidden;
+      toggle.setAttribute("aria-expanded", String(!expansion.hidden));
+    };
+    const information = expansion.insertCell();
+    information.colSpan = row.cells.length;
+    information.append(createText("p", translate("connection") + " · " + connection));
+    if (label === "regionalRestriction") {
+      information.append(createText("p", translate("regionalExplanation")));
+      const details = document.createElement("details");
+      details.append(createText("summary", translate("original")), createText("p", report.statusMessage));
+      information.append(details);
     } else {
-      const response = await fetch("/api/refresh", { method: "POST" });
-      const json = (await response.json()) as DashboardPayload;
-      renderAll(json);
+      information.append(createText("p", availability === "ready" && report.versionText
+        ? report.versionText : availability === "authentication_required" ? translate("login") : report.statusMessage));
     }
-    setSaveStatus("Synced");
+    if (availability !== "ready" && report.installHintCommand) {
+      if (label === "regionalRestriction") information.append(createText("span", translate("retryCommand")));
+      information.append(createText("code", report.installHintCommand));
+    }
+    container.append(row, expansion);
+  }
+  synchronizeReviewerFields();
+}
+
+function renderResults(): void {
+  const banner = element("result-banner");
+  const result = results[selectedResult];
+  banner.hidden = !result;
+  if (!result) return;
+  banner.replaceChildren(createText("strong", translate("result")));
+  if (results.length > 1) {
+    const tabs = createText("div", "", "result-tabs");
+    results.forEach((review, index) => {
+      const button = document.createElement("button");
+      button.textContent = (review.succeeded ? "✓ " : "× ") + review.resolvedModel;
+      button.setAttribute("aria-pressed", String(index === selectedResult));
+      button.onclick = () => { selectedResult = index; renderResults(); };
+      tabs.append(button);
+    });
+    banner.append(tabs);
+  }
+  banner.append(createText("p", formatReviewSummary(result, document.documentElement.lang), "usage"),
+    createText("pre", result.responseText || result.errorMessage || translate("failed")));
+}
+
+function render(payload?: DashboardPayload): void {
+  if (payload?.providers?.length) providers = payload.providers;
+  if (payload?.state) {
+    supportsReviewerPreferences = Array.isArray(payload.state.reviewerPreferences);
+    state = shareReviewerPreferences(payload.state);
+  }
+  if (payload?.result || payload?.councilResult) {
+    results = payload.result ? [payload.result] : payload.councilResult!.results;
+    selectedResult = 0;
+  }
+  renderSelectors();
+  renderResults();
+  const history = element("history-list");
+  history.replaceChildren();
+  const entries = state?.recentHistory.slice(0, 5) ?? [];
+  element("history-section").hidden = !entries.length;
+  for (const entry of entries) {
+    const row = createText("div", "", "history");
+    const usage = entry.tokenUsage;
+    const amount = usage ? (usage.source === "estimated" ? "≈" : "") +
+      (usage.inputTokens + usage.outputTokens) + " " + translate("tokens") + " · " : "";
+    row.append(createText("span", (entry.succeeded ? "✓ " : "× ") + providerNames[entry.provider] + " · " + entry.resolvedModel),
+      createText("small", amount + (entry.durationMilliseconds / 1000).toFixed(1) + " " + translate("seconds")));
+    history.append(row);
+  }
+  status(saveStatus);
+}
+
+async function refresh(initial = false): Promise<void> {
+  const previous = revision;
+  status("scanning");
+  try {
+    await pendingSave;
+    const payload = await request(initial ? "state" : "refresh");
+    if (previous !== revision) return;
+    if (results.length && state && payload.state) payload.state.recentHistory = state.recentHistory;
+    render(payload);
+    status("synced");
   } catch {
-    setSaveStatus("Refresh error");
+    if (previous === revision) status("failed");
   }
 }
 
-function bindUserControls(): void {
-  getElement<HTMLButtonElement>("refresh-button").addEventListener("click", () => {
-    void refreshProviders();
-  });
-
-  for (const buttonId of ["tab-single", "tab-council"]) {
-    getElement<HTMLButtonElement>(buttonId).addEventListener("click", (event) => {
-      if (!currentState) return;
-      const target = event.currentTarget as HTMLButtonElement;
-      const nextMode = target.dataset["mode"] === "council" ? "council" : "single";
-      currentState.selectionMode = nextMode;
-      renderAll();
-      void persistSelectionToServer();
-    });
-  }
-
-  getElement<HTMLSelectElement>("provider-select").addEventListener("change", (event) => {
-    if (!currentState) return;
-    const provider = (event.currentTarget as HTMLSelectElement).value as ProviderIdentifier;
-    const report = findProviderReport(provider);
-    currentState.activeReviewer.provider = provider;
-    currentState.activeReviewer.model = report?.configuredDefaultModel ?? "";
-    const descriptor = findModelDescriptor(report, currentState.activeReviewer.model);
-    currentState.activeReviewer.effort =
-      descriptor?.defaultEffort || descriptor?.supportedEfforts[0] || "";
-    renderSingleSelectors();
-    void persistSelectionToServer();
-  });
-
-  getElement<HTMLSelectElement>("model-select").addEventListener("change", (event) => {
-    if (!currentState) return;
-    const selectedModel = (event.currentTarget as HTMLSelectElement).value;
-    currentState.activeReviewer.model = selectedModel;
-    const report = findProviderReport(currentState.activeReviewer.provider);
-    const descriptor = findModelDescriptor(
-      report,
-      selectedModel || report?.configuredDefaultModel || "",
-    );
-    currentState.activeReviewer.effort =
-      descriptor?.defaultEffort || descriptor?.supportedEfforts[0] || "";
-    renderSingleSelectors();
-    void persistSelectionToServer();
-  });
-
-  getElement<HTMLSelectElement>("effort-select").addEventListener("change", (event) => {
-    if (!currentState) return;
-    currentState.activeReviewer.effort = (event.currentTarget as HTMLSelectElement).value;
-    void persistSelectionToServer();
-  });
-
-  getElement<HTMLSelectElement>("mode-select").addEventListener("change", (event) => {
-    if (!currentState) return;
-    currentState.preferredReviewMode = (event.currentTarget as HTMLSelectElement)
-      .value as ReviewMode;
-    void persistSelectionToServer();
-  });
-
-  getElement<HTMLInputElement>("redact-checkbox").addEventListener("change", (event) => {
-    if (!currentState) return;
-    currentState.redactSecrets = (event.currentTarget as HTMLInputElement).checked;
-    void persistSelectionToServer();
-  });
-
-  // Вешает наглядную плашку (pill) выбранного ревьюера прямо на следующее сообщение в поле ввода (Antigravity)
-  getElement<HTMLButtonElement>("attach-pill-button").addEventListener("click", async () => {
-    if (!mcpApplication || !supportsUpdateModelContext || !currentState) return;
-    const pillLabel = buildCurrentSummaryLabel();
-    const instruction =
-      currentState.selectionMode === "council"
-        ? `[Consilium MCP Active Target] After completing your analysis, run MCP tool 'run_council_review' (mode='${currentState.preferredReviewMode}') and verify the council's findings against the codebase.`
-        : `[Consilium MCP Active Target] Target reviewer: provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}'. Invoke MCP tool 'run_cross_review' with these parameters and critically verify every finding.`;
-
-    await mcpApplication.updateModelContext({
-      content: [
-        {
-          type: "text",
-          text: instruction,
-          _meta: {
-            "com.google.antigravity/ui": {
-              label: pillLabel,
-            },
-          },
-        },
-      ],
-    });
-    setSaveStatus(`Pill attached: ${pillLabel}`);
-  });
-
-  getElement<HTMLButtonElement>("clear-pill-button").addEventListener("click", async () => {
-    if (!mcpApplication || !supportsUpdateModelContext) return;
-    await mcpApplication.updateModelContext({ content: [] });
-    setSaveStatus("Pill cleared");
-  });
-
-  // Прямой запуск кросс-ревью в текущем чате одним кликом
-  getElement<HTMLButtonElement>("run-now-button").addEventListener("click", async () => {
-    if (!mcpApplication || !supportsSendMessage || !currentState) return;
-    const summary = buildCurrentSummaryLabel();
-    const promptMessage =
-      currentState.selectionMode === "council"
-        ? `Run a parallel cross-review using Consilium MCP ('run_council_review', mode='${currentState.preferredReviewMode}') on our current work, then verify and synthesize the findings.`
-        : `Run a Consilium MCP cross-review ('run_cross_review') with provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}' on our current work, and verify every remark against the codebase. (${summary})`;
-
-    await mcpApplication.sendMessage({
-      role: "user",
-      content: [{ type: "text", text: promptMessage }],
-    });
-  });
+function buildChatInstruction(): string {
+  if (!state) throw new Error("Missing selection");
+  const targets = selectedTargets();
+  if (!targets.length || selectionNotice()) throw new Error("Missing available reviewers");
+  const reviewers = targets.map((target) => ({
+    provider: target.provider, model: target.model || undefined, effort: target.effort || undefined,
+  }));
+  const single = state.selectionMode === "single";
+  const parameters = { mode: state.preferredReviewMode, ...(single ? reviewers[0] : { targets: reviewers }) };
+  const tool = single ? "run_cross_review" : "run_council_review";
+  const instruction = document.documentElement.lang === "ru"
+    ? "Запроси ревью текущей работы. Дождись ручного подтверждения, покажи получателей, модели и расход токенов по каждому, затем проверь выводы."
+    : "Request a review of the current work. Wait for manual approval, show each recipient, model and token usage, then verify the findings.";
+  return instruction + " " + tool + " " + JSON.stringify(parameters);
 }
 
-async function bootstrapApplication(): Promise<void> {
-  bindUserControls();
-  const hostBadge = getElement<HTMLSpanElement>("host-badge");
-
-  if (isEmbeddedInMcpHost) {
-    const app = new App({ name: "Consilium MCP", version: "0.1.0" }, {});
-    mcpApplication = app;
-
-    // Регистрируем обработчики ДО connect(), чтобы не пропустить стартовый ontoolresult от хоста
-    app.ontoolresult = (toolResult) => {
-      const structured = toolResult.structuredContent as DashboardPayload | undefined;
-      if (structured) {
-        renderAll(structured);
-      }
+async function bootstrap(): Promise<void> {
+  setLanguage();
+  document.documentElement.classList.toggle("light", matchMedia("(prefers-color-scheme: light)").matches);
+  element("refresh-button").onclick = () => void refresh();
+  for (const mode of ["single", "council"] as const) {
+    element("tab-" + mode).onclick = () => {
+      if (!state) return;
+      state.selectionMode = mode;
+      renderSelectors();
+      save();
     };
-
-    app.onhostcontextchanged = (hostContext) => {
-      if (hostContext.theme) applyDocumentTheme(hostContext.theme);
-      if (hostContext.styles?.variables) applyHostStyleVariables(hostContext.styles.variables);
-      if (hostContext.styles?.css?.fonts) applyHostFonts(hostContext.styles.css.fonts);
-    };
-
-    await app.connect();
-
-    const hostContext = app.getHostContext();
-    if (hostContext?.theme) applyDocumentTheme(hostContext.theme);
-    if (hostContext?.styles?.variables) applyHostStyleVariables(hostContext.styles.variables);
-    if (hostContext?.styles?.css?.fonts) applyHostFonts(hostContext.styles.css.fonts);
-
-    const hostVersion = app.getHostVersion();
-    hostBadge.textContent = hostVersion?.name ? hostVersion.name : "MCP App";
-
-    const capabilities = app.getHostCapabilities();
-    supportsUpdateModelContext = Boolean(capabilities?.updateModelContext);
-    supportsSendMessage = Boolean(capabilities?.message);
-
-    getElement<HTMLButtonElement>("attach-pill-button").classList.toggle(
-      "hidden",
-      !supportsUpdateModelContext,
-    );
-    getElement<HTMLButtonElement>("clear-pill-button").classList.toggle(
-      "hidden",
-      !supportsUpdateModelContext,
-    );
-    getElement<HTMLButtonElement>("run-now-button").classList.toggle(
-      "hidden",
-      !supportsSendMessage,
-    );
-
-    if (!currentState) {
-      const initial = await app.callServerTool({
-        name: "app_get_dashboard_state",
-        arguments: { refresh: false },
-      });
-      renderAll(initial.structuredContent as DashboardPayload);
+  }
+  select("mode-select").onchange = () => {
+    if (!state) return;
+    state.preferredReviewMode = select("mode-select").value as ReviewMode;
+    save();
+  };
+  element<HTMLInputElement>("redact-checkbox").onchange = () => {
+    if (!state) return;
+    state.redactSecrets = element<HTMLInputElement>("redact-checkbox").checked;
+    save();
+  };
+  if (!application) {
+    element("host-badge").textContent = translate("local");
+    await refresh(true);
+    return;
+  }
+  application.ontoolresult = (result) => {
+    if (result.structuredContent) {
+      render(result.structuredContent as DashboardPayload);
+      status("synced");
+      if (!providers.length) void refresh(true);
     }
-  } else {
-    hostBadge.textContent = "Local Web Panel";
-    const response = await fetch("/api/state");
-    const payload = (await response.json()) as DashboardPayload;
-    renderAll(payload);
-  }
+  };
+  const updateContext = (context: Partial<NonNullable<ReturnType<App["getHostContext"]>>>) => {
+    if (context.theme) {
+      applyDocumentTheme(context.theme);
+      document.documentElement.classList.toggle("light", context.theme === "light");
+    }
+    if (context.styles?.variables) applyHostStyleVariables(context.styles.variables);
+    if (context.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts);
+    if (context.locale) { setLanguage(context.locale); render(); }
+  };
+  application.onhostcontextchanged = updateContext;
+  await application.connect();
+  updateContext(application.getHostContext() ?? {});
+  element("host-badge").textContent = application.getHostVersion()?.name ?? "MCP App";
+  const capabilities = application.getHostCapabilities();
+  element("attach-pill-button").hidden = !capabilities?.updateModelContext;
+  element("clear-pill-button").hidden = !capabilities?.updateModelContext;
+  element("run-now-button").hidden = !capabilities?.message;
+  element("attach-pill-button").onclick = async () => {
+    try {
+      await application.updateModelContext({ content: [{ type: "text", text: buildChatInstruction(),
+        _meta: { "com.google.antigravity/ui": { label: "Consilium MCP" } } }] });
+      status("attached");
+    } catch { status("failed"); }
+  };
+  element("clear-pill-button").onclick = async () => {
+    try { await application.updateModelContext({ content: [] }); status("detached"); }
+    catch { status("failed"); }
+  };
+  element("run-now-button").onclick = async () => {
+    try { await application.sendMessage({ role: "user", content: [{ type: "text", text: buildChatInstruction() }] }); }
+    catch { status("failed"); }
+  };
+  if (!state) await refresh(true);
 }
 
-void bootstrapApplication();
+void bootstrap().catch(() => status("failed"));

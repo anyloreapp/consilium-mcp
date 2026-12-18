@@ -1,3 +1,7 @@
+import { lock } from "proper-lockfile";
+import { z } from "zod";
+import { councilSchema, selectionSchema, reviewerSchema, reviewModeSchema } from "../reviewSchemas.js";
+import { shareReviewerPreferences } from "../reviewerPreferences.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,7 +22,7 @@ export function resolveConsiliumHomeDirectory(): string {
 }
 
 export function createDefaultConsiliumState(): PersistedConsiliumState {
-  return {
+  return shareReviewerPreferences({
     selectionMode: "single",
     activeReviewer: {
       provider: "codex",
@@ -34,94 +38,104 @@ export function createDefaultConsiliumState(): PersistedConsiliumState {
     maximumRecursionDepth: 2,
     defaultTimeoutSeconds: 300,
     recentHistory: [],
-  };
+  } satisfies Omit<PersistedConsiliumState, "reviewerPreferences">);
 }
 
-/**
- * Хранилище общих настроек, выбранной модели-ревьюера и краткой истории запусков.
- * Использует атомарную запись через временный файл, чтобы одновременный доступ
- * из Antigravity, Codex, Claude и веб-панели не повреждал state.json.
- */
+const settingsSchema = selectionSchema.extend({
+  redactSecrets: z.boolean(),
+  maximumRecursionDepth: z.number().int().min(1).max(3),
+  defaultTimeoutSeconds: z.number().int().min(15).max(1200),
+}).strip();
+
+const historySchema = z.array(z.object({
+  identifier: z.string(), createdAtIso: z.string(), mode: reviewModeSchema,
+  provider: reviewerSchema.shape.provider, requestedModel: z.string(), resolvedModel: z.string(),
+  effort: z.string(), succeeded: z.boolean(), durationMilliseconds: z.number(),
+  tokenUsage: z.object({ source: z.enum(["cli", "estimated"]), inputTokens: z.number(), outputTokens: z.number() }).optional(),
+}));
+
+function readDocument(filePath: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return fallback;
+    throw new Error("Cannot read Consilium state. Check local configuration.");
+  }
+}
+
 export class ConsiliumStateStore {
-  private readonly stateFilePath: string;
+  private readonly directory: string;
 
   public constructor(customDirectoryPath?: string) {
-    const baseDirectory = customDirectoryPath
-      ? path.resolve(customDirectoryPath)
-      : resolveConsiliumHomeDirectory();
-    this.stateFilePath = path.join(baseDirectory, "state.json");
+    this.directory = customDirectoryPath ? path.resolve(customDirectoryPath) : resolveConsiliumHomeDirectory();
   }
 
   public getStateFilePath(): string {
-    return this.stateFilePath;
+    return path.join(this.directory, "state.json");
   }
 
-  public loadState(): PersistedConsiliumState {
+  private historyPath(projectDirectory: string): string {
+    const project = crypto.createHash("sha256").update(projectDirectory).digest("hex");
+    return path.join(this.directory, `history-${project}.json`);
+  }
+
+  public loadState(projectDirectory?: string): PersistedConsiliumState {
     const defaults = createDefaultConsiliumState();
-    if (!fs.existsSync(this.stateFilePath)) {
-      return defaults;
+    const stored = z.record(z.string(), z.unknown()).parse(readDocument(this.getStateFilePath(), {}));
+    // Прежняя панель позволяла сохранить совет из одного участника. Сохраняем его выбор.
+    const reviewers = stored.councilReviewers;
+    if (Array.isArray(reviewers) && reviewers.length === 1) {
+      const first = reviewerSchema.parse(reviewers[0]);
+      const partner = defaults.councilReviewers.find((candidate) => candidate.provider !== first.provider);
+      stored.councilReviewers = councilSchema.parse([first, partner]);
     }
+    const settings = shareReviewerPreferences(settingsSchema.parse({ ...defaults, ...stored }));
+    let recentHistory: PersistedReviewHistoryEntry[] = [];
+    if (projectDirectory) {
+      try {
+        recentHistory = historySchema.parse(readDocument(this.historyPath(projectDirectory), []))
+          .slice(0, MAXIMUM_HISTORY_ENTRIES);
+      } catch {
+        // Недоступная история не должна скрывать результат текущего ревью.
+      }
+    }
+    return { ...settings, recentHistory };
+  }
 
+  private async writeDocument(filePath: string, build: () => unknown): Promise<void> {
+    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    // Блокировка охватывает и чтение, и запись, в том числе из других процессов.
+    const release = await lock(filePath, {
+      realpath: false, retries: { retries: 20, minTimeout: 10, maxTimeout: 100 },
+    });
+    const temporary = path.join(this.directory, `.state.${crypto.randomUUID()}.tmp`);
     try {
-      const rawJson = fs.readFileSync(this.stateFilePath, "utf8");
-      const parsed = JSON.parse(rawJson) as Partial<PersistedConsiliumState>;
-      return {
-        ...defaults,
-        ...parsed,
-        activeReviewer: {
-          ...defaults.activeReviewer,
-          ...(parsed.activeReviewer ?? {}),
-        },
-        councilReviewers: Array.isArray(parsed.councilReviewers) && parsed.councilReviewers.length > 0
-          ? parsed.councilReviewers
-          : defaults.councilReviewers,
-        recentHistory: Array.isArray(parsed.recentHistory)
-          ? parsed.recentHistory.slice(0, MAXIMUM_HISTORY_ENTRIES)
-          : [],
-      };
-    } catch {
-      return defaults;
+      const content = JSON.stringify(build(), null, 2);
+      fs.writeFileSync(temporary, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fs.renameSync(temporary, filePath);
+    } finally {
+      await release();
+      fs.rmSync(temporary, { force: true });
     }
   }
 
-  public saveState(nextState: PersistedConsiliumState): PersistedConsiliumState {
-    const directoryPath = path.dirname(this.stateFilePath);
-    fs.mkdirSync(directoryPath, { recursive: true });
-
-    const normalizedState: PersistedConsiliumState = {
-      ...nextState,
-      recentHistory: nextState.recentHistory.slice(0, MAXIMUM_HISTORY_ENTRIES),
-    };
-
-    const temporaryFilePath = path.join(
-      directoryPath,
-      `.state.${process.pid}.${crypto.randomUUID()}.tmp`,
-    );
-    fs.writeFileSync(temporaryFilePath, JSON.stringify(normalizedState, null, 2), "utf8");
-    fs.renameSync(temporaryFilePath, this.stateFilePath);
-    return normalizedState;
+  public async updateState(
+    updater: (state: PersistedConsiliumState) => PersistedConsiliumState,
+  ): Promise<PersistedConsiliumState> {
+    await this.writeDocument(this.getStateFilePath(), () => {
+      const settings = settingsSchema.parse(updater(this.loadState()));
+      return shareReviewerPreferences(settings);
+    });
+    return this.loadState();
   }
 
-  public updateState(
-    updater: (currentState: PersistedConsiliumState) => PersistedConsiliumState,
-  ): PersistedConsiliumState {
-    const currentState = this.loadState();
-    const updatedState = updater(currentState);
-    return this.saveState(updatedState);
-  }
-
-  public appendHistoryEntry(
-    entryWithoutIdentifier: Omit<PersistedReviewHistoryEntry, "identifier" | "createdAtIso">,
-  ): PersistedConsiliumState {
-    const entry: PersistedReviewHistoryEntry = {
-      identifier: crypto.randomUUID(),
-      createdAtIso: new Date().toISOString(),
-      ...entryWithoutIdentifier,
-    };
-
-    return this.updateState((currentState) => ({
-      ...currentState,
-      recentHistory: [entry, ...currentState.recentHistory].slice(0, MAXIMUM_HISTORY_ENTRIES),
-    }));
+  public async appendHistoryEntry(
+    entry: Omit<PersistedReviewHistoryEntry, "identifier" | "createdAtIso"> & { workingDirectoryPath: string },
+  ): Promise<void> {
+    const filePath = this.historyPath(entry.workingDirectoryPath);
+    await this.writeDocument(filePath, () => historySchema.parse([
+      { ...entry, identifier: crypto.randomUUID(), createdAtIso: new Date().toISOString() },
+      ...historySchema.parse(readDocument(filePath, [])),
+    ]).slice(0, MAXIMUM_HISTORY_ENTRIES));
   }
 }

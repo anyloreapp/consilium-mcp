@@ -5,6 +5,7 @@ import type {
   ProviderIdentifier,
   ProviderStatusReport,
   ReviewMode,
+  ReviewerSelection,
   SingleReviewResult,
 } from "../types.js";
 
@@ -12,10 +13,8 @@ export interface ProviderReviewExecutionInput {
   requestedModel: string;
   requestedEffort: string;
   mode: ReviewMode;
-  sanitizedBrief: string;
+  promptText: string;
   redactedSecretsCount: number;
-  filePaths: string[];
-  gitBaseBranch?: string;
   workingDirectoryPath: string;
   timeoutSeconds: number;
   childRecursionEnvironment: Record<string, string>;
@@ -25,6 +24,7 @@ export interface ProviderReviewExecutionInput {
 export interface ReviewerProviderAdapter {
   readonly provider: ProviderIdentifier;
   readonly displayName: string;
+  resolveSelection(selection: ReviewerSelection): ReviewerSelection;
   detectStatus(): Promise<ProviderStatusReport>;
   executeReview(input: ProviderReviewExecutionInput): Promise<SingleReviewResult>;
 }
@@ -79,6 +79,7 @@ export function isExecutableFile(candidateFilePath: string): boolean {
  */
 export async function discoverExecutableInWsl(
   binaryBaseName: string,
+  abortSignal?: AbortSignal,
 ): Promise<DiscoveredExecutable | null> {
   if (process.platform !== "win32") {
     return null;
@@ -94,6 +95,7 @@ export async function discoverExecutableInWsl(
     // Определяем список дистрибутивов WSL (wsl -l -q выводит UTF-16LE, поэтому убираем нулевые байты)
     const listResult = await runIsolatedProcess({
       executablePath: wslExecutable,
+      abortSignal,
       argumentsList: ["-l", "-q"],
       workingDirectoryPath: systemRoot,
       timeoutSeconds: 5,
@@ -123,7 +125,8 @@ export async function discoverExecutableInWsl(
 
     const probeResult = await runIsolatedProcess({
       executablePath: wslExecutable,
-      argumentsList: ["-d", preferredDistribution, "--", "sh", "-s"],
+      abortSignal,
+      argumentsList: ["-d", preferredDistribution, "--exec", "sh", "-s"],
       workingDirectoryPath: systemRoot,
       standardInputText: lookupScript,
       timeoutSeconds: 6,

@@ -1,3 +1,4 @@
+import { parseCodexEvents } from "./reviewUsage.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,12 +6,12 @@ import { translateWindowsPathToWslPath } from "../security/pathGuard.js";
 import { runIsolatedProcess } from "../security/processRunner.js";
 import type {
   ModelDescriptor,
+  ReviewerSelection,
   ProviderStatusReport,
   SingleReviewResult,
 } from "../types.js";
 import {
   buildWslBridgeEnvironment,
-  composeUnifiedReviewPrompt,
   discoverExecutableInWsl,
   isExecutableFile,
   locateNativeExecutableInPath,
@@ -120,7 +121,7 @@ function loadCodexModelsFromCache(codexHome: string): ModelDescriptor[] {
   }
 }
 
-async function discoverCodexExecutable(codexHome: string): Promise<DiscoveredExecutable | null> {
+async function discoverCodexExecutable(codexHome: string, abortSignal?: AbortSignal): Promise<DiscoveredExecutable | null> {
   const inPath = locateNativeExecutableInPath("codex");
   if (inPath) {
     return { executablePath: inPath, executionBridge: "native", wslDistributionName: null };
@@ -179,7 +180,7 @@ async function discoverCodexExecutable(codexHome: string): Promise<DiscoveredExe
     return { executablePath: sandboxBinary, executionBridge: "native", wslDistributionName: null };
   }
 
-  return discoverExecutableInWsl("codex");
+  return discoverExecutableInWsl("codex", abortSignal);
 }
 
 function resolveRequestedCodexModel(
@@ -223,6 +224,19 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "codex" as const;
   public readonly displayName = "OpenAI Codex / ChatGPT";
 
+  public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
+    const home = resolveCodexHomeDirectory();
+    const { configuredModel } = readConfiguredCodexModelAndCliPath(home);
+    const { resolvedSlug, matchedDescriptor } = resolveRequestedCodexModel(
+      selection.model, loadCodexModelsFromCache(home), configuredModel,
+    );
+    const effort = selection.effort || matchedDescriptor?.defaultEffort || "medium";
+    if (matchedDescriptor?.supportedEfforts.length && !matchedDescriptor.supportedEfforts.includes(effort)) {
+      throw new Error(`Unsupported Codex effort '${effort}' for ${resolvedSlug}.`);
+    }
+    return { provider: this.provider, model: resolvedSlug, effort };
+  }
+
   public async detectStatus(): Promise<ProviderStatusReport> {
     const codexHome = resolveCodexHomeDirectory();
     const { configuredModel } = readConfiguredCodexModelAndCliPath(codexHome);
@@ -254,7 +268,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
               argumentsList: [
                 "-d",
                 discovered.wslDistributionName,
-                "--",
+                "--exec",
                 discovered.executablePath,
                 "--version",
               ],
@@ -262,6 +276,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
               timeoutSeconds: 8,
             })
           : await runIsolatedProcess({
+              provider: this.provider,
               executablePath: discovered.executablePath,
               argumentsList: ["--version"],
               workingDirectoryPath: os.tmpdir(),
@@ -274,7 +289,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
 
     const hasAuthFile = fs.existsSync(path.join(codexHome, "auth.json"));
     const hasOpenAiKey = (process.env["OPENAI_API_KEY"] ?? "").trim().length > 0;
-    const isAuthenticated = hasAuthFile || hasOpenAiKey || discovered.executionBridge === "wsl";
+    const isAuthenticated = hasAuthFile || hasOpenAiKey;
 
     return {
       provider: this.provider,
@@ -296,9 +311,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
   public async executeReview(input: ProviderReviewExecutionInput): Promise<SingleReviewResult> {
     const startedAt = Date.now();
     const codexHome = resolveCodexHomeDirectory();
-    const { configuredModel } = readConfiguredCodexModelAndCliPath(codexHome);
-    const models = loadCodexModelsFromCache(codexHome);
-    const discovered = await discoverCodexExecutable(codexHome);
+    const discovered = await discoverCodexExecutable(codexHome, input.abortSignal);
 
     if (!discovered) {
       return {
@@ -316,43 +329,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
       };
     }
 
-    const { resolvedSlug, matchedDescriptor } = resolveRequestedCodexModel(
-      input.requestedModel,
-      models,
-      configuredModel,
-    );
-
-    const normalizedEffort = input.requestedEffort.trim().toLowerCase();
-    if (
-      normalizedEffort.length > 0 &&
-      matchedDescriptor &&
-      matchedDescriptor.supportedEfforts.length > 0 &&
-      !matchedDescriptor.supportedEfforts.includes(normalizedEffort)
-    ) {
-      return {
-        provider: this.provider,
-        requestedModel: input.requestedModel,
-        resolvedModel: resolvedSlug,
-        effort: normalizedEffort,
-        mode: input.mode,
-        succeeded: false,
-        durationMilliseconds: Date.now() - startedAt,
-        redactedSecretsCount: input.redactedSecretsCount,
-        responseText: "",
-        diagnosticNotice: null,
-        errorMessage: `Effort '${normalizedEffort}' is not supported by Codex model '${resolvedSlug}'. Supported efforts: ${matchedDescriptor.supportedEfforts.join(", ")}.`,
-      };
-    }
-
-    const effectiveEffort =
-      normalizedEffort || matchedDescriptor?.defaultEffort || "medium";
-
-    const promptText = composeUnifiedReviewPrompt({
-      mode: input.mode,
-      sanitizedBrief: input.sanitizedBrief,
-      filePaths: input.filePaths,
-    });
-
+    const { requestedModel: resolvedSlug, requestedEffort: effectiveEffort, promptText } = input;
     const privateTemporaryDirectoryPath = fs.mkdtempSync(
       path.join(os.tmpdir(), "consilium-codex-"),
     );
@@ -377,6 +354,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
         "--sandbox",
         "read-only",
         "--ephemeral",
+        "--json",
         "--skip-git-repo-check",
         "--color",
         "never",
@@ -406,7 +384,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
               argumentsList: [
                 "-d",
                 discovered.wslDistributionName,
-                "--",
+                "--exec",
                 discovered.executablePath,
                 ...codexArguments,
               ],
@@ -418,6 +396,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
             })
           : await runIsolatedProcess({
               executablePath: discovered.executablePath,
+              provider: this.provider,
               argumentsList: codexArguments,
               workingDirectoryPath: input.workingDirectoryPath,
               standardInputText: promptText,
@@ -456,7 +435,6 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
           diagnosticNotice: null,
           errorMessage:
             executionResult.standardError.trim() ||
-            executionResult.standardOutput.trim() ||
             `Codex exited with code ${executionResult.exitCode}.`,
         };
       }
@@ -464,7 +442,9 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
       const capturedFileText = fs.existsSync(hostOutputFilePath)
         ? fs.readFileSync(hostOutputFilePath, "utf8").trim()
         : "";
-      const responseText = capturedFileText || executionResult.standardOutput.trim();
+      const events = parseCodexEvents(executionResult.standardOutput);
+      if (executionResult.outputTruncated && !capturedFileText) throw new Error("Codex event stream truncated.");
+      const responseText = capturedFileText || events.responseText;
 
       if (responseText.length === 0) {
         return {
@@ -489,10 +469,11 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
         effort: effectiveEffort,
         mode: input.mode,
         succeeded: true,
+        tokenUsage: executionResult.outputTruncated ? undefined : events.tokenUsage,
         durationMilliseconds: executionResult.durationMilliseconds,
         redactedSecretsCount: input.redactedSecretsCount,
         responseText,
-        diagnosticNotice: null,
+        diagnosticNotice: executionResult.outputTruncated ? "Codex event stream truncated." : null,
         errorMessage: null,
       };
     } finally {

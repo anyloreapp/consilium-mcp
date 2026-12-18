@@ -10,8 +10,8 @@ export default defineConfig({
   clean: false,
   splitting: false,
   dts: false,
-  noExternal: [/@modelcontextprotocol\/.*/, /zod/],
+  noExternal: [/@modelcontextprotocol\/.*/, /zod/, /toml-eslint-parser/, /proper-lockfile/],
   banner: {
-    js: "#!/usr/bin/env node",
+    js: '#!/usr/bin/env node\nimport { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
   },
 });

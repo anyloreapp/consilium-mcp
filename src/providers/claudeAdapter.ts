@@ -1,15 +1,17 @@
+import { readTokenUsage } from "./reviewUsage.js";
 import os from "node:os";
 import path from "node:path";
 import { translateWindowsPathToWslPath } from "../security/pathGuard.js";
 import { runIsolatedProcess } from "../security/processRunner.js";
 import type {
   ModelDescriptor,
+  ReviewerSelection,
+  ReviewTokenUsage,
   ProviderStatusReport,
   SingleReviewResult,
 } from "../types.js";
 import {
   buildWslBridgeEnvironment,
-  composeUnifiedReviewPrompt,
   discoverExecutableInWsl,
   isExecutableFile,
   locateNativeExecutableInPath,
@@ -44,7 +46,7 @@ const CLAUDE_MODELS_CATALOG: ModelDescriptor[] = [
   },
 ];
 
-async function discoverClaudeExecutable(): Promise<DiscoveredExecutable | null> {
+async function discoverClaudeExecutable(abortSignal?: AbortSignal): Promise<DiscoveredExecutable | null> {
   const inPath = locateNativeExecutableInPath("claude");
   if (inPath) {
     return { executablePath: inPath, executionBridge: "native", wslDistributionName: null };
@@ -75,12 +77,14 @@ async function discoverClaudeExecutable(): Promise<DiscoveredExecutable | null> 
     }
   }
 
-  return discoverExecutableInWsl("claude");
+  return discoverExecutableInWsl("claude", abortSignal);
 }
 
 function parseClaudeJsonOutput(rawOutput: string): {
   responseText: string;
   isError: boolean;
+  tokenUsage?: ReviewTokenUsage;
+  reportedModel?: string;
 } {
   const trimmed = rawOutput.trim();
   if (trimmed.length === 0) {
@@ -91,11 +95,16 @@ function parseClaudeJsonOutput(rawOutput: string): {
     const parsed = JSON.parse(trimmed) as {
       result?: string;
       is_error?: boolean;
+      usage?: unknown;
+      modelUsage?: Record<string, unknown>;
       error?: string;
     };
     if (typeof parsed.result === "string") {
+      const models = Object.keys(parsed.modelUsage ?? {});
       return {
         responseText: parsed.result.trim(),
+        tokenUsage: readTokenUsage(parsed.usage),
+        reportedModel: models.length === 1 ? models[0] : undefined,
         isError: Boolean(parsed.is_error),
       };
     }
@@ -115,6 +124,18 @@ function parseClaudeJsonOutput(rawOutput: string): {
 export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "claude" as const;
   public readonly displayName = "Anthropic Claude Code";
+
+  public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
+    const requested = selection.model.toLowerCase();
+    const descriptor = CLAUDE_MODELS_CATALOG.find((model) =>
+      model.slug === requested || model.displayName.toLowerCase() === requested,
+    );
+    const effort = selection.effort || descriptor?.defaultEffort || "medium";
+    if (!CLAUDE_SUPPORTED_EFFORTS.includes(effort)) {
+      throw new Error(`Unsupported Claude effort '${effort}'.`);
+    }
+    return { provider: this.provider, model: descriptor?.slug || selection.model || "sonnet", effort };
+  }
 
   public async detectStatus(): Promise<ProviderStatusReport> {
     const discovered = await discoverClaudeExecutable();
@@ -145,7 +166,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
               argumentsList: [
                 "-d",
                 discovered.wslDistributionName,
-                "--",
+                "--exec",
                 discovered.executablePath,
                 "--version",
               ],
@@ -168,7 +189,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
                 argumentsList: [
                   "-d",
                   discovered.wslDistributionName,
-                  "--",
+                  "--exec",
                   discovered.executablePath,
                   "auth",
                   "status",
@@ -251,7 +272,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
 
   public async executeReview(input: ProviderReviewExecutionInput): Promise<SingleReviewResult> {
     const startedAt = Date.now();
-    const discovered = await discoverClaudeExecutable();
+    const discovered = await discoverClaudeExecutable(input.abortSignal);
 
     if (!discovered) {
       return {
@@ -269,46 +290,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
       };
     }
 
-    const requestedTrimmed = input.requestedModel.trim();
-    const matchedCatalog = CLAUDE_MODELS_CATALOG.find(
-      (entry) =>
-        entry.slug.toLowerCase() === requestedTrimmed.toLowerCase() ||
-        entry.displayName.toLowerCase() === requestedTrimmed.toLowerCase(),
-    );
-    const resolvedModel = matchedCatalog
-      ? matchedCatalog.slug
-      : requestedTrimmed.length > 0
-        ? requestedTrimmed
-        : "sonnet";
-
-    const normalizedEffort = input.requestedEffort.trim().toLowerCase();
-    if (
-      normalizedEffort.length > 0 &&
-      !CLAUDE_SUPPORTED_EFFORTS.includes(normalizedEffort)
-    ) {
-      return {
-        provider: this.provider,
-        requestedModel: input.requestedModel,
-        resolvedModel,
-        effort: normalizedEffort,
-        mode: input.mode,
-        succeeded: false,
-        durationMilliseconds: Date.now() - startedAt,
-        redactedSecretsCount: input.redactedSecretsCount,
-        responseText: "",
-        diagnosticNotice: null,
-        errorMessage: `Effort '${normalizedEffort}' is not supported by Claude Code CLI. Supported efforts: ${CLAUDE_SUPPORTED_EFFORTS.join(", ")}.`,
-      };
-    }
-
-    const effectiveEffort =
-      normalizedEffort || matchedCatalog?.defaultEffort || "medium";
-
-    const promptText = composeUnifiedReviewPrompt({
-      mode: input.mode,
-      sanitizedBrief: input.sanitizedBrief,
-      filePaths: input.filePaths,
-    });
+    const { requestedModel: resolvedModel, requestedEffort: effectiveEffort, promptText } = input;
 
     // Жёсткая изоляция read-only: --safe-mode сохраняет OAuth claude.ai, но отключает хуки/MCP/плагины;
     // --restricted и --tools Read,Grep,Glob физически убирают инструменты записи и выполнения команд.
@@ -349,7 +331,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
           discovered.wslDistributionName,
           "--cd",
           wslDirectoryPath,
-          "--",
+          "--exec",
           discovered.executablePath,
           ...claudeArguments,
         ],
@@ -362,6 +344,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
     } else {
       executionResult = await runIsolatedProcess({
         executablePath: discovered.executablePath,
+        provider: this.provider,
         argumentsList: claudeArguments,
         workingDirectoryPath: input.workingDirectoryPath,
         standardInputText: promptText,
@@ -387,6 +370,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
       };
     }
 
+    if (executionResult.outputTruncated) throw new Error("Claude output truncated.");
     const parsedOutput = parseClaudeJsonOutput(executionResult.standardOutput);
 
     if (executionResult.exitCode !== 0 || parsedOutput.isError) {
@@ -401,6 +385,8 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
         redactedSecretsCount: input.redactedSecretsCount,
         responseText: "",
         diagnosticNotice: null,
+        tokenUsage: parsedOutput.tokenUsage,
+        reportedModel: parsedOutput.reportedModel,
         errorMessage:
           parsedOutput.responseText ||
           executionResult.standardError.trim() ||
@@ -431,6 +417,8 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
       effort: effectiveEffort,
       mode: input.mode,
       succeeded: true,
+      tokenUsage: parsedOutput.tokenUsage,
+      reportedModel: parsedOutput.reportedModel,
       durationMilliseconds: executionResult.durationMilliseconds,
       redactedSecretsCount: input.redactedSecretsCount,
       responseText: parsedOutput.responseText,

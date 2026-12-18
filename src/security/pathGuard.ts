@@ -27,24 +27,22 @@ function normalizeComparisonPath(rawPath: string): string {
  * Проверяет, что переданная рабочая директория существует и является конкретной папкой проекта,
  * а не корнем диска, системным каталогом ОС или всей домашней папкой пользователя.
  */
-export function validateWorkingDirectoryPath(candidateDirectoryPath: string): string {
+export function validateWorkingDirectoryPath(candidateDirectoryPath: string, allowedRoots?: string[]): string {
   const trimmedPath = candidateDirectoryPath.trim();
   if (trimmedPath.length === 0) {
     throw new Error("Working directory path must not be empty.");
   }
 
-  const resolvedPath = path.resolve(trimmedPath);
-  if (!fs.existsSync(resolvedPath)) {
-    throw new Error(`Working directory does not exist: ${resolvedPath}`);
-  }
-
+  if (!path.isAbsolute(trimmedPath) || /[\r\n\0]/.test(trimmedPath)) throw new Error("Expected an absolute project path.");
+  // На Windows realpathSync.native возвращает UNKNOWN для доступных UNC-путей WSL.
+  const resolvedPath = fs.realpathSync(trimmedPath);
   const statistics = fs.statSync(resolvedPath);
   if (!statistics.isDirectory()) {
     throw new Error(`Working directory path is not a directory: ${resolvedPath}`);
   }
 
   const normalizedResolved = normalizeComparisonPath(resolvedPath);
-  const normalizedHome = normalizeComparisonPath(os.homedir());
+  const normalizedHome = normalizeComparisonPath(fs.realpathSync(os.homedir()));
 
   if (normalizedResolved === normalizedHome) {
     throw new Error(
@@ -69,12 +67,46 @@ export function validateWorkingDirectoryPath(candidateDirectoryPath: string): st
   }
 
   for (const forbiddenDirectory of FORBIDDEN_POSIX_DIRECTORIES) {
-    if (normalizedResolved === normalizeComparisonPath(forbiddenDirectory)) {
+    const systemDirectory = normalizeComparisonPath(forbiddenDirectory);
+    if (normalizedResolved === systemDirectory ||
+        (!["/", "/home", "/Users", "/mnt", "/var"].includes(forbiddenDirectory) &&
+          normalizedResolved.startsWith(systemDirectory + "/"))) {
       throw new Error(`Refusing to use system root directory as working directory: ${resolvedPath}`);
     }
   }
 
+  if (allowedRoots && !allowedRoots.some((root) => {
+    try {
+      return isContained(validateWorkingDirectoryPath(root), resolvedPath);
+    } catch { return false; }
+  })) throw new Error("Project outside permitted roots. Check MCP roots or CONSILIUM_ALLOWED_ROOTS.");
   return resolvedPath;
+}
+
+function isContained(directory: string, candidate: string): boolean {
+  const distribution = windowsSubsystemDistribution(directory);
+  if (distribution) {
+    if (windowsSubsystemDistribution(candidate)?.toLowerCase() !== distribution.toLowerCase()) return false;
+    const root = translateWindowsPathToWslPath(directory, distribution);
+    const target = translateWindowsPathToWslPath(candidate, distribution);
+    return target === root || target.startsWith(root + "/");
+  }
+  const relative = path.relative(directory, candidate);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+export function validateReviewFiles(directory: string, filePaths: string[]): string[] {
+  return filePaths.map((filePath) => {
+    if (!filePath.trim() || /[\r\n\0]/.test(filePath)) throw new Error("Invalid file path.");
+    const resolved = fs.realpathSync(path.resolve(directory, filePath));
+    if (!isContained(directory, resolved)) throw new Error("File outside review directory.");
+    return path.relative(directory, resolved);
+  });
+}
+
+export function windowsSubsystemDistribution(directory: string): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  return directory.replace(/\\/g, "/").match(/^\/\/wsl(?:\.localhost|\$)\/([^/]+)\//i)?.[1];
 }
 
 /**

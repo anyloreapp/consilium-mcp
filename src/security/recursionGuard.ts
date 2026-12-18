@@ -7,6 +7,7 @@ export interface RecursionValidationInput {
   targetProvider: ProviderIdentifier;
   currentEnvironment?: NodeJS.ProcessEnv;
   maximumDepth?: number;
+  initiatingProvider?: ProviderIdentifier;
 }
 
 export type RecursionChildEnvironment = Record<string, string> & {
@@ -50,6 +51,10 @@ export function validateAndBuildChildRecursionEnvironment(
     );
   }
 
+  // Запоминаем клиента в первой дочерней цепочке, не увеличивая глубину за саму инициацию.
+  if (!visitedProviders.length && input.initiatingProvider && input.initiatingProvider !== input.targetProvider) {
+    visitedProviders.push(input.initiatingProvider);
+  }
   const nextChain = [...visitedProviders, input.targetProvider].join(",");
   const nextDepth = String(currentDepth + 1);
 

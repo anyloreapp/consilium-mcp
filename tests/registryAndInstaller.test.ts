@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { isSelectionBlocked, selectableReviewers } from "../src/reviewerAvailability.js";
 import {
   removeCodexTomlMcpSection,
   upsertCodexTomlMcpSection,
@@ -22,6 +23,7 @@ function createMockAdapter(provider: ProviderIdentifier): ReviewerProviderAdapte
   return {
     provider,
     displayName: `Mock ${provider}`,
+    resolveSelection: (selection) => selection,
     async detectStatus(): Promise<ProviderStatusReport> {
       return {
         provider,
@@ -55,7 +57,7 @@ function createMockAdapter(provider: ProviderIdentifier): ReviewerProviderAdapte
         succeeded: true,
         durationMilliseconds: 12,
         redactedSecretsCount: input.redactedSecretsCount,
-        responseText: `[${provider}] Verified brief: ${input.sanitizedBrief}`,
+        responseText: `[${provider}] Verified brief: ${input.promptText}`,
         diagnosticNotice: null,
         errorMessage: null,
       };
@@ -99,6 +101,63 @@ describe("TOML configuration merger", () => {
 });
 
 describe("ConsiliumProviderRegistry & StateStore", () => {
+  it("blocks sign-in and regional restrictions without treating a timeout as a region ban", async () => {
+    const codex = await createMockAdapter("codex").detectStatus();
+    const claude = await createMockAdapter("claude").detectStatus();
+    const antigravity = await createMockAdapter("antigravity").detectStatus();
+    claude.availabilityStatus = "authentication_required";
+    antigravity.availabilityStatus = "network_blocked";
+    antigravity.statusMessage = "Connection timeout";
+    expect(isSelectionBlocked(antigravity)).toBe(false);
+    antigravity.statusMessage = "Antigravity is not currently available in your location.";
+    const reports = [codex, claude, antigravity];
+    const reviewers = reports.map(({ provider }) => ({ provider, model: "", effort: "" }));
+    expect(selectableReviewers(reviewers, reports)).toEqual([reviewers[0]]);
+    expect(selectableReviewers(reviewers.slice(1), reports)).toEqual([]);
+    claude.availabilityStatus = "ready";
+    expect(selectableReviewers(reviewers, reports)).toEqual(reviewers.slice(0, 2));
+  });
+
+  it("rejects blocked additions and stops the entire review before confirmation", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "consilium-availability-"));
+    try {
+      const store = new ConsiliumStateStore(directory);
+      const claude = createMockAdapter("claude");
+      const antigravity = createMockAdapter("antigravity");
+      const login = await claude.detectStatus();
+      const region = await antigravity.detectStatus();
+      login.availabilityStatus = "authentication_required";
+      region.availabilityStatus = "network_blocked";
+      region.statusMessage = "Not available in your region";
+      claude.detectStatus = async () => login;
+      antigravity.detectStatus = async () => region;
+      const registry = new ConsiliumProviderRegistry(store, [createMockAdapter("codex"), claude, antigravity]);
+      const confirm = vi.fn(async () => true);
+      const authorization = { allowedRoots: [directory], confirm, language: "en" as const };
+      const request = { brief: "Local test", workingDirectoryPath: directory };
+      await expect(registry.executeCouncilReview(request, authorization)).rejects.toThrow("Sign in required");
+      await expect(registry.executeSingleReview({
+        ...request, provider: "antigravity", mode: "verify_conclusions",
+      }, authorization)).rejects.toThrow("Region restricted");
+      expect(confirm).not.toHaveBeenCalled();
+      const { selectionMode, activeReviewer, councilReviewers, preferredReviewMode } = store.loadState();
+      const selection = { selectionMode, activeReviewer, councilReviewers, preferredReviewMode };
+      await registry.savePanelSelection({ ...selection, preferredReviewMode: "git_diff" });
+      await expect(registry.savePanelSelection({
+        ...selection, activeReviewer: { provider: "claude", model: "sonnet", effort: "medium" },
+      })).rejects.toThrow("Sign in required");
+      await expect(registry.savePanelSelection({
+        ...selection, councilReviewers: [activeReviewer, { provider: "antigravity", model: "gemini", effort: "" }],
+      })).rejects.toThrow("Region restricted");
+      expect(store.loadState().preferredReviewMode).toBe("git_diff");
+      login.availabilityStatus = "ready";
+      await registry.listProviderStatuses(true);
+      await registry.checkReviewerAccess("claude");
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("executes single and parallel council reviews, masks secrets, and persists history", async () => {
     const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "consilium_state_test_"));
     const tempProject = fs.mkdtempSync(path.join(os.tmpdir(), "consilium_project_test_"));
@@ -111,6 +170,7 @@ describe("ConsiliumProviderRegistry & StateStore", () => {
         createMockAdapter("antigravity"),
       ]);
 
+      const authorization = { allowedRoots: [tempProject], confirm: async () => true };
       const singleResult = await registry.executeSingleReview({
         provider: "codex",
         model: "codex-pro",
@@ -118,7 +178,7 @@ describe("ConsiliumProviderRegistry & StateStore", () => {
         mode: "verify_conclusions",
         brief: "Check token sk-proj-1234567890ABCDEFGHIJKLMN in handler",
         workingDirectoryPath: tempProject,
-      });
+      }, authorization);
 
       expect(singleResult.succeeded).toBe(true);
       expect(singleResult.redactedSecretsCount).toBe(1);
@@ -131,12 +191,12 @@ describe("ConsiliumProviderRegistry & StateStore", () => {
         ],
         brief: "Compare architecture trade-offs",
         workingDirectoryPath: tempProject,
-      });
+      }, authorization);
 
       expect(councilResult.results).toHaveLength(2);
       expect(councilResult.results.every((item) => item.succeeded)).toBe(true);
 
-      const savedState = stateStore.loadState();
+      const savedState = stateStore.loadState(fs.realpathSync.native(tempProject));
       expect(savedState.recentHistory).toHaveLength(3);
     } finally {
       fs.rmSync(tempHome, { recursive: true, force: true });

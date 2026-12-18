@@ -1,3 +1,5 @@
+import { parseTOML } from "toml-eslint-parser";
+import { z } from "zod";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -30,7 +32,8 @@ Use the connected **Consilium MCP** tools instead of ad-hoc shell scripts:
    - **Independent opinion first (\`mode: "independent_opinion"\`):** Ask the target reviewer first, then verify every claim directly against workspace files.
    - **Git diff review (\`mode: "git_diff"\`):** Review uncommitted or branch changes.
 3. **Parallel council (\`run_council_review\`):** Query 2+ models simultaneously when the user asks for a panel/consilium verdict.
-4. **Verification & iteration rules:**
+4. **Manual approval and reporting:** Never approve on behalf of the user or retry a declined review. Show each recipient, model, effort and token count in chat. Label estimates and unavailable totals.
+5. **Verification & iteration rules:**
    - Critically verify every external remark against actual project files — never blindly accept or dismiss feedback.
    - Maximum **2 follow-up rounds (3 total rounds)**.
    - Report which provider, exact model, and effort level ran, agreements, verified issues fixed, and evidence-backed disagreements.
@@ -45,42 +48,6 @@ const ANTIGRAVITY_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 </svg>
 `;
 
-function materializeStableRuntimeEntry(): {
-  nodeCommandPath: string;
-  entryScriptPath: string;
-} {
-  const { entryScriptFilePath, bundledUiHtmlFilePath } = resolveConsiliumRuntimePaths(
-    import.meta.url,
-  );
-  const isUncPath =
-    entryScriptFilePath.startsWith("\\\\") || entryScriptFilePath.startsWith("//");
-
-  if (!isUncPath) {
-    return {
-      nodeCommandPath: process.execPath,
-      entryScriptPath: entryScriptFilePath,
-    };
-  }
-
-  const runtimeDirectory = path.join(resolveConsiliumHomeDirectory(), "runtime");
-  const runtimeUiDirectory = path.join(runtimeDirectory, "ui");
-  fs.mkdirSync(runtimeUiDirectory, { recursive: true });
-
-  const targetEntryPath = path.join(runtimeDirectory, "index.js");
-  const targetUiPath = path.join(runtimeUiDirectory, "index.html");
-
-  fs.copyFileSync(entryScriptFilePath, targetEntryPath);
-  const uiContent = readTextFileIfPresent(bundledUiHtmlFilePath);
-  if (uiContent !== null) {
-    writeTextFileAtomically(targetUiPath, uiContent);
-  }
-
-  return {
-    nodeCommandPath: process.execPath,
-    entryScriptPath: targetEntryPath,
-  };
-}
-
 function readTextFileIfPresent(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, "utf8");
@@ -94,7 +61,7 @@ function readTextFileIfPresent(filePath: string): string | null {
 
 function writeTextFileAtomically(filePath: string, content: string): void {
   const parentDirectory = path.dirname(filePath);
-  fs.mkdirSync(parentDirectory, { recursive: true });
+  fs.mkdirSync(parentDirectory, { recursive: true, mode: 0o700 });
   const temporaryFilePath = path.join(
     parentDirectory,
     `.consilium.${process.pid}.${crypto.randomUUID()}.tmp`,
@@ -107,338 +74,174 @@ function writeTextFileAtomically(filePath: string, content: string): void {
   fs.renameSync(temporaryFilePath, filePath);
 }
 
-function writeBackupFromSnapshot(filePath: string, previousContent: string | null): void {
-  if (previousContent !== null) {
-    writeTextFileAtomically(`${filePath}.consilium.bak`, previousContent);
+export function removeCodexTomlMcpSection(existingToml: string): string {
+  let result = existingToml;
+  // Диапазоны синтаксического дерева сохраняют посторонние таблицы, комментарии и многострочные строки.
+  const nodes = parseTOML(existingToml).body[0].body;
+  for (const node of [...nodes].reverse()) {
+    if (node.type !== "TOMLTable" || node.resolvedKey[0] !== "mcp_servers" ||
+        node.resolvedKey[1] !== "consilium") continue;
+    const [start, end] = node.range;
+    result = result.slice(0, start) + result.slice(end).replace(/^\r?\n/, "");
   }
-}
-
-function escapeTomlSingleQuoted(rawValue: string): string {
-  return `'${rawValue.replace(/'/g, "''")}'`;
+  parseTOML(result);
+  return result;
 }
 
 export function upsertCodexTomlMcpSection(
-  existingToml: string,
-  nodeCommandPath: string,
-  entryScriptPath: string,
+  existingToml: string, nodeCommandPath: string, entryScriptPath: string,
 ): string {
-  const cleanedToml = removeCodexTomlMcpSection(existingToml).trimEnd();
-  const useSingleQuotes =
-    !nodeCommandPath.includes("'") && !entryScriptPath.includes("'");
-
-  const formattedCommand = useSingleQuotes
-    ? escapeTomlSingleQuoted(nodeCommandPath)
-    : JSON.stringify(nodeCommandPath);
-  const formattedEntry = useSingleQuotes
-    ? escapeTomlSingleQuoted(entryScriptPath)
-    : JSON.stringify(entryScriptPath);
-
-  const sectionBlock = [
+  const cleaned = removeCodexTomlMcpSection(existingToml);
+  const newline = existingToml.includes("\r\n") ? "\r\n" : "\n";
+  const prefix = cleaned && !cleaned.endsWith("\n") ? cleaned + newline : cleaned;
+  const updated = prefix + [
     "[mcp_servers.consilium]",
-    `command = ${formattedCommand}`,
-    `args = [${formattedEntry}, "serve"]`,
-  ].join("\n");
-
-  return cleanedToml.length > 0 ? `${cleanedToml}\n\n${sectionBlock}\n` : `${sectionBlock}\n`;
+    `command = ${JSON.stringify(nodeCommandPath)}`,
+    `args = [${JSON.stringify(entryScriptPath)}, "serve"]`, "",
+  ].join(newline);
+  parseTOML(updated);
+  return updated;
 }
 
-export function removeCodexTomlMcpSection(existingToml: string): string {
-  const lines = existingToml.split(/\r?\n/);
-  const outputLines: string[] = [];
-  let skippingConsiliumSection = false;
-
-  for (const line of lines) {
-    const sectionHeaderMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
-    if (sectionHeaderMatch?.[1]) {
-      const sectionName = sectionHeaderMatch[1].trim();
-      skippingConsiliumSection =
-        sectionName === "mcp_servers.consilium" ||
-        sectionName.startsWith("mcp_servers.consilium.");
-    }
-    if (!skippingConsiliumSection) {
-      outputLines.push(line);
-    }
-  }
-
-  return outputLines.join("\n").replace(/\n{3,}/g, "\n\n");
-}
-
-function installIntoAntigravity(
-  nodeCommandPath: string,
-  entryScriptPath: string,
-  removeLegacySkills: boolean,
-): ClientInstallationReport {
-  const geminiConfigDirectory = path.join(os.homedir(), ".gemini", "config");
-  if (!fs.existsSync(geminiConfigDirectory) && !fs.existsSync(path.join(os.homedir(), ".gemini"))) {
-    return {
-      clientName: "Google Antigravity",
-      action: "skipped",
-      targetLocation: geminiConfigDirectory,
-      details: "~/.gemini directory not present on this OS profile.",
-    };
-  }
-
-  const pluginRoot = path.join(geminiConfigDirectory, "plugins", "consilium");
-  const assetsDirectory = path.join(pluginRoot, "assets");
-  const skillDirectory = path.join(pluginRoot, "skills", "consilium-review");
-  const existed = fs.existsSync(pluginRoot);
-
-  fs.mkdirSync(assetsDirectory, { recursive: true });
-  fs.mkdirSync(skillDirectory, { recursive: true });
-
-  const pluginManifest = {
-    name: "consilium",
-    displayName: "Consilium MCP",
-    version: "0.1.0",
-    description:
-      "Universal read-only peer review & parallel council MCP App across Codex/ChatGPT, Claude, and Antigravity.",
-    logo: "assets/logo.svg",
-    suggestedPrompts: [
-      "Open the Consilium MCP panel to choose a cross-review model",
-      "Cross-review my conclusions with GPT-6.3-Astra",
-      "Run a parallel council review across Codex and Claude",
-    ],
-  };
-
-  const mcpConfiguration = {
-    mcpServers: {
-      consilium: {
-        command: nodeCommandPath,
-        args: [entryScriptPath, "serve"],
-      },
-    },
-  };
-
-  fs.writeFileSync(
-    path.join(pluginRoot, "plugin.json"),
-    JSON.stringify(pluginManifest, null, 2),
-    "utf8",
-  );
-  fs.writeFileSync(
-    path.join(pluginRoot, "mcp_config.json"),
-    JSON.stringify(mcpConfiguration, null, 2),
-    "utf8",
-  );
-  fs.writeFileSync(path.join(assetsDirectory, "logo.svg"), ANTIGRAVITY_LOGO_SVG, "utf8");
-  fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), UNIVERSAL_SKILL_MARKDOWN, "utf8");
-
-  if (removeLegacySkills) {
-    const legacySkillDirectory = path.join(geminiConfigDirectory, "skills", "cross-review-codex");
-    if (fs.existsSync(legacySkillDirectory)) {
-      fs.rmSync(legacySkillDirectory, { recursive: true, force: true });
-    }
-  }
-
-  return {
-    clientName: "Google Antigravity",
-    action: existed ? "updated" : "installed",
-    targetLocation: pluginRoot,
-    details: "Installed plugin bundle (MCP server 'consilium_consilium' + MCP App side-pane + skill).",
-  };
-}
-
-function installIntoCodex(
-  nodeCommandPath: string,
-  entryScriptPath: string,
-  removeLegacySkills: boolean,
-): ClientInstallationReport {
-  const codexHome = (process.env["CODEX_HOME"] ?? "").trim() || path.join(os.homedir(), ".codex");
-  if (!fs.existsSync(codexHome)) {
-    return {
-      clientName: "OpenAI Codex / ChatGPT",
-      action: "skipped",
-      targetLocation: codexHome,
-      details: "~/.codex directory not present on this OS profile.",
-    };
-  }
-
-  const configTomlPath = path.join(codexHome, "config.toml");
-  const existingSnapshot = readTextFileIfPresent(configTomlPath);
-  const existingToml = existingSnapshot ?? "";
-  const hadConsilium = existingToml.includes("[mcp_servers.consilium]");
-
-  writeBackupFromSnapshot(configTomlPath, existingSnapshot);
-  const updatedToml = upsertCodexTomlMcpSection(existingToml, nodeCommandPath, entryScriptPath);
-  writeTextFileAtomically(configTomlPath, updatedToml);
-
-  const skillDirectory = path.join(codexHome, "skills", "consilium-review");
-  fs.mkdirSync(skillDirectory, { recursive: true });
-  fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), UNIVERSAL_SKILL_MARKDOWN, "utf8");
-
-  if (removeLegacySkills) {
-    const legacySkillDirectory = path.join(codexHome, "skills", "cross-review-antigravity");
-    if (fs.existsSync(legacySkillDirectory)) {
-      fs.rmSync(legacySkillDirectory, { recursive: true, force: true });
-    }
-  }
-
-  return {
-    clientName: "OpenAI Codex / ChatGPT",
-    action: hadConsilium ? "updated" : "installed",
-    targetLocation: configTomlPath,
-    details: "Registered [mcp_servers.consilium] + global skill 'consilium-review'.",
-  };
-}
-
-function upsertJsonMcpConfigFile(
-  jsonFilePath: string,
-  nodeCommandPath: string,
-  entryScriptPath: string,
-): "installed" | "updated" {
-  let rootObject: Record<string, unknown> = {};
-  const existingJsonSnapshot = readTextFileIfPresent(jsonFilePath);
-  if (existingJsonSnapshot !== null) {
-    writeBackupFromSnapshot(jsonFilePath, existingJsonSnapshot);
-    try {
-      rootObject = JSON.parse(existingJsonSnapshot) as Record<string, unknown>;
-    } catch {
-      rootObject = {};
-    }
-  }
-
-  const mcpServers =
-    typeof rootObject["mcpServers"] === "object" && rootObject["mcpServers"] !== null
-      ? (rootObject["mcpServers"] as Record<string, unknown>)
-      : {};
-  const existed = Boolean(mcpServers["consilium"]);
-
-  mcpServers["consilium"] = {
-    command: nodeCommandPath,
-    args: [entryScriptPath, "serve"],
-  };
-  rootObject["mcpServers"] = mcpServers;
-
-  writeTextFileAtomically(jsonFilePath, JSON.stringify(rootObject, null, 2));
-  return existed ? "updated" : "installed";
-}
-
-function installIntoClaude(
-  nodeCommandPath: string,
-  entryScriptPath: string,
-): ClientInstallationReport[] {
-  const reports: ClientInstallationReport[] = [];
-  const claudeDotDirectory = path.join(os.homedir(), ".claude");
-  const claudeCodeJsonPath = path.join(os.homedir(), ".claude.json");
-
-  if (fs.existsSync(claudeDotDirectory) || fs.existsSync(claudeCodeJsonPath)) {
-    const action = upsertJsonMcpConfigFile(claudeCodeJsonPath, nodeCommandPath, entryScriptPath);
-    const skillDirectory = path.join(claudeDotDirectory, "skills", "consilium-review");
-    fs.mkdirSync(skillDirectory, { recursive: true });
-    fs.writeFileSync(path.join(skillDirectory, "SKILL.md"), UNIVERSAL_SKILL_MARKDOWN, "utf8");
-
-    reports.push({
-      clientName: "Anthropic Claude Code",
-      action,
-      targetLocation: claudeCodeJsonPath,
-      details: "Registered mcpServers.consilium + skill ~/.claude/skills/consilium-review.",
-    });
+const jsonObject = z.record(z.string(), z.unknown());
+function updateClaudeDocument(content: string | null, entryScriptPath: string | null): string | null {
+  const document = jsonObject.parse(content === null ? {} : JSON.parse(content));
+  const servers = document.mcpServers === undefined ? {} : jsonObject.parse(document.mcpServers);
+  if (!entryScriptPath) {
+    if (!Object.hasOwn(servers, "consilium")) return content;
+    delete servers.consilium;
   } else {
-    reports.push({
-      clientName: "Anthropic Claude Code",
-      action: "skipped",
-      targetLocation: claudeDotDirectory,
-      details: "~/.claude not present on this OS profile.",
+    servers.consilium = { command: process.execPath, args: [entryScriptPath, "serve"] };
+  }
+  return JSON.stringify({ ...document, mcpServers: servers }, null, 2);
+}
+
+interface FileChange {
+  location: string;
+  previous: string | null;
+  next: string | null;
+  backup: boolean;
+}
+
+function applyChanges(changes: FileChange[]): void {
+  const written: FileChange[] = [];
+  try {
+    for (const change of changes) {
+      const { location, previous, next } = change;
+      if (readTextFileIfPresent(location) !== previous) throw new Error(`File changed during installation: ${location}`);
+      if (change.backup && previous !== null) {
+        const original = location + ".consilium.bak";
+        const backup = fs.existsSync(original) ? original + "." + crypto.randomUUID() : original;
+        fs.writeFileSync(backup, previous, { mode: 0o600, flag: "wx" });
+      }
+      if (next === null) fs.unlinkSync(location);
+      else writeTextFileAtomically(location, next);
+      written.push(change);
+    }
+  } catch (error) {
+    for (const change of written.reverse()) {
+      if (readTextFileIfPresent(change.location) !== change.next) continue;
+      if (change.previous === null) fs.unlinkSync(change.location);
+      else writeTextFileAtomically(change.location, change.previous);
+    }
+    throw error;
+  }
+}
+
+function synchronizeClients(install: boolean): ClientInstallationReport[] {
+  const home = os.homedir();
+  const codex = path.resolve(process.env.CODEX_HOME?.trim() || path.join(home, ".codex"));
+  const gemini = path.join(home, ".gemini");
+  const claude = path.join(home, ".claude");
+  const desktop = process.platform === "win32" ? path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "Claude")
+    : process.platform === "darwin" ? path.join(home, "Library", "Application Support", "Claude")
+      : path.join(home, ".config", "Claude");
+  const directory = resolveConsiliumHomeDirectory();
+  const entry = path.join(directory, "runtime", "index.js");
+  const manifestPath = path.join(directory, "managed-files.json");
+  const hashes = z.record(z.string(), z.string()).parse(JSON.parse(readTextFileIfPresent(manifestPath) ?? "{}"));
+  const digest = (content: string) => crypto.createHash("sha256").update(content).digest("hex");
+  const changes: FileChange[] = [];
+  const reports: ClientInstallationReport[] = [];
+
+  function plan(location: string, transform: (previous: string | null) => string | null, backup = false): boolean {
+    const previous = readTextFileIfPresent(location);
+    const next = transform(previous);
+    if (previous === next) return false;
+    changes.push({ location, previous, next, backup });
+    return true;
+  }
+
+  function managed(location: string, content: string): void {
+    plan(location, (previous) => {
+      if (previous !== null && hashes[location] !== digest(previous)) {
+        reports.push({ clientName: "Consilium MCP", action: "skipped", targetLocation: location,
+          details: "Preserved an untracked or locally modified file." });
+        return previous;
+      }
+      if (install) hashes[location] = digest(content);
+      else delete hashes[location];
+      return install ? content : null;
     });
   }
 
-  const claudeDesktopConfigPath =
-    process.platform === "win32"
-      ? path.join(process.env["APPDATA"] ?? "", "Claude", "claude_desktop_config.json")
-      : process.platform === "darwin"
-        ? path.join(
-            os.homedir(),
-            "Library",
-            "Application Support",
-            "Claude",
-            "claude_desktop_config.json",
-          )
-        : path.join(os.homedir(), ".config", "Claude", "claude_desktop_config.json");
-
-  if (fs.existsSync(path.dirname(claudeDesktopConfigPath))) {
-    const action = upsertJsonMcpConfigFile(
-      claudeDesktopConfigPath,
-      nodeCommandPath,
-      entryScriptPath,
-    );
+  function registration(clientName: string, targetLocation: string, toml = false): void {
+    const existed = fs.existsSync(targetLocation);
+    const changed = plan(targetLocation, (previous) => {
+      if (!toml) return updateClaudeDocument(previous, install ? entry : null);
+      if (install) return upsertCodexTomlMcpSection(previous ?? "", process.execPath, entry);
+      return previous && removeCodexTomlMcpSection(previous);
+    }, true);
     reports.push({
-      clientName: "Anthropic Claude Desktop",
-      action,
-      targetLocation: claudeDesktopConfigPath,
-      details: "Registered mcpServers.consilium for Claude Desktop MCP Apps.",
+      clientName, targetLocation, action: !changed ? "skipped" : !install ? "removed" : existed ? "updated" : "installed",
+      details: changed ? "Synchronized Consilium MCP registration." : "No registration changes.",
     });
   }
 
+  const skill = (base: string) => managed(path.join(base, "skills", "consilium-review", "SKILL.md"), UNIVERSAL_SKILL_MARKDOWN);
+  if (fs.existsSync(codex)) {
+    registration("OpenAI Codex", path.join(codex, "config.toml"), true);
+    skill(codex);
+  }
+  const claudeDocument = path.join(home, ".claude.json");
+  if (fs.existsSync(claude) || fs.existsSync(claudeDocument)) {
+    registration("Claude Code", claudeDocument);
+    skill(claude);
+  }
+  if (fs.existsSync(desktop)) registration("Claude Desktop", path.join(desktop, "claude_desktop_config.json"));
+  if (fs.existsSync(gemini)) {
+    const plugin = path.join(gemini, "config", "plugins", "consilium");
+    const previousCount = changes.length;
+    managed(path.join(plugin, "plugin.json"), JSON.stringify({
+      name: "consilium", displayName: "Consilium MCP", version: "0.1.0", logo: "assets/logo.svg",
+      description: "Cross-model peer review with manual approval.",
+      suggestedPrompts: ["Open the Consilium MCP panel", "Request a parallel council review"],
+    }, null, 2));
+    managed(path.join(plugin, "mcp_config.json"), JSON.stringify({
+      mcpServers: { consilium: { command: process.execPath, args: [entry, "serve"] } },
+    }, null, 2));
+    managed(path.join(plugin, "assets", "logo.svg"), ANTIGRAVITY_LOGO_SVG);
+    skill(plugin);
+    reports.push({ clientName: "Google Antigravity", targetLocation: plugin,
+      action: changes.length === previousCount ? "skipped" : install ? "installed" : "removed",
+      details: "Processed managed plugin files only." });
+  }
+  if (install && reports.length) {
+    const source = resolveConsiliumRuntimePaths(import.meta.url);
+    const server = fs.readFileSync(source.entryScriptFilePath, "utf8");
+    const panel = fs.readFileSync(source.bundledUiHtmlFilePath, "utf8");
+    plan(entry, () => server, true);
+    plan(path.join(directory, "runtime", "ui", "index.html"), () => panel, true);
+  }
+  if (changes.length) plan(manifestPath, () => JSON.stringify(hashes, null, 2));
+  applyChanges(changes);
   return reports;
 }
 
-export function runConsiliumInstaller(options?: {
-  removeLegacySkills?: boolean;
-}): ClientInstallationReport[] {
-  const removeLegacySkills = options?.removeLegacySkills ?? true;
-  const { nodeCommandPath, entryScriptPath } = materializeStableRuntimeEntry();
-
-  const reports: ClientInstallationReport[] = [
-    installIntoAntigravity(nodeCommandPath, entryScriptPath, removeLegacySkills),
-    installIntoCodex(nodeCommandPath, entryScriptPath, removeLegacySkills),
-    ...installIntoClaude(nodeCommandPath, entryScriptPath),
-  ];
-
-  return reports;
+export function runConsiliumInstaller(): ClientInstallationReport[] {
+  return synchronizeClients(true);
 }
 
 export function runConsiliumUninstaller(): ClientInstallationReport[] {
-  const reports: ClientInstallationReport[] = [];
-
-  const antigravityPlugin = path.join(os.homedir(), ".gemini", "config", "plugins", "consilium");
-  if (fs.existsSync(antigravityPlugin)) {
-    fs.rmSync(antigravityPlugin, { recursive: true, force: true });
-    reports.push({
-      clientName: "Google Antigravity",
-      action: "removed",
-      targetLocation: antigravityPlugin,
-      details: "Removed plugin directory.",
-    });
-  }
-
-  const codexHome = (process.env["CODEX_HOME"] ?? "").trim() || path.join(os.homedir(), ".codex");
-  const codexToml = path.join(codexHome, "config.toml");
-  const currentCodexToml = readTextFileIfPresent(codexToml);
-  if (currentCodexToml !== null && currentCodexToml.includes("[mcp_servers.consilium]")) {
-    writeBackupFromSnapshot(codexToml, currentCodexToml);
-    writeTextFileAtomically(codexToml, removeCodexTomlMcpSection(currentCodexToml));
-    reports.push({
-      clientName: "OpenAI Codex / ChatGPT",
-      action: "removed",
-      targetLocation: codexToml,
-      details: "Removed [mcp_servers.consilium] section.",
-    });
-  }
-  const codexSkill = path.join(codexHome, "skills", "consilium-review");
-  fs.rmSync(codexSkill, { recursive: true, force: true });
-
-  const claudeJson = path.join(os.homedir(), ".claude.json");
-  const currentClaudeJson = readTextFileIfPresent(claudeJson);
-  if (currentClaudeJson !== null) {
-    try {
-      const parsed = JSON.parse(currentClaudeJson) as Record<string, unknown>;
-      const servers = parsed["mcpServers"] as Record<string, unknown> | undefined;
-      if (servers && servers["consilium"]) {
-        writeBackupFromSnapshot(claudeJson, currentClaudeJson);
-        delete servers["consilium"];
-        writeTextFileAtomically(claudeJson, JSON.stringify(parsed, null, 2));
-        reports.push({
-          clientName: "Anthropic Claude Code",
-          action: "removed",
-          targetLocation: claudeJson,
-          details: "Removed mcpServers.consilium entry.",
-        });
-      }
-    } catch {
-      // Игнорируем битый JSON
-    }
-  }
-  const claudeSkill = path.join(os.homedir(), ".claude", "skills", "consilium-review");
-  fs.rmSync(claudeSkill, { recursive: true, force: true });
-
-  return reports;
+  return synchronizeClients(false);
 }

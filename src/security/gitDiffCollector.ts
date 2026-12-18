@@ -1,3 +1,5 @@
+import path from "node:path";
+import { translateWindowsPathToWslPath, windowsSubsystemDistribution } from "./pathGuard.js";
 import { locateNativeExecutableInPath } from "../providers/providerInterface.js";
 import { runIsolatedProcess } from "./processRunner.js";
 
@@ -18,78 +20,66 @@ export function validateSafeGitReference(gitBaseBranch: string): string {
   return trimmed;
 }
 
-/**
- * Собирает git status и git diff на стороне сервера перед отправкой провайдерам.
- * Это гарантирует одинаковую работу режима git_diff во всех адаптерах, включая
- * Claude (--restricted без Bash) и Antigravity (permissions.deny command(*)).
- */
 export async function collectRepositoryGitDiff(input: {
   workingDirectoryPath: string;
   gitBaseBranch?: string;
+  abortSignal?: AbortSignal;
 }): Promise<string> {
-  const gitExecutable = locateNativeExecutableInPath("git") ?? "git";
-  const safeBaseBranch = validateSafeGitReference(input.gitBaseBranch ?? "");
-
-  const statusResult = await runIsolatedProcess({
-    executablePath: gitExecutable,
-    argumentsList: ["--no-pager", "status", "--short"],
-    workingDirectoryPath: input.workingDirectoryPath,
-    timeoutSeconds: 15,
-  });
-
-  if (statusResult.exitCode !== 0) {
-    throw new Error(
-      `Failed to collect git status in '${input.workingDirectoryPath}': ${statusResult.standardError.trim() || "not a git repository"}`,
-    );
-  }
-
-  const diffArguments =
-    safeBaseBranch.length > 0
-      ? ["--no-pager", "diff", `${safeBaseBranch}...HEAD`, "--"]
-      : ["--no-pager", "diff", "HEAD", "--"];
-
-  let diffResult = await runIsolatedProcess({
-    executablePath: gitExecutable,
-    argumentsList: diffArguments,
-    workingDirectoryPath: input.workingDirectoryPath,
-    timeoutSeconds: 20,
-  });
-
-  // Если в новом репозитории ещё нет коммита HEAD, снимаем обычный индексный и рабочий дифф
-  if (diffResult.exitCode !== 0 && safeBaseBranch.length === 0) {
-    const unstaged = await runIsolatedProcess({
-      executablePath: gitExecutable,
-      argumentsList: ["--no-pager", "diff", "--"],
-      workingDirectoryPath: input.workingDirectoryPath,
+  const distribution = windowsSubsystemDistribution(input.workingDirectoryPath);
+  const systemDirectory = process.env.SystemRoot ?? "C:\\Windows";
+  const executablePath = distribution
+    ? path.join(systemDirectory, "System32", "wsl.exe") : locateNativeExecutableInPath("git");
+  const bridge = distribution ? [
+    "--distribution", distribution, "--cd", translateWindowsPathToWslPath(input.workingDirectoryPath, distribution),
+    "--exec", "git",
+  ] : [];
+  if (!executablePath) throw new Error("Git is unavailable.");
+  const base = validateSafeGitReference(input.gitBaseBranch ?? "");
+  const git = async (argumentsList: string[], allowMissing = false): Promise<string | null> => {
+    const result = await runIsolatedProcess({
+      executablePath,
+      argumentsList: [
+        ...bridge, "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=" + (process.platform === "win32" && !distribution ? "NUL" : "/dev/null"),
+        ...argumentsList,
+      ],
+      workingDirectoryPath: distribution ? systemDirectory : input.workingDirectoryPath,
       timeoutSeconds: 20,
+      abortSignal: input.abortSignal,
+      maximumOutputBytes: MAXIMUM_CAPTURED_DIFF_CHARACTERS * 4,
     });
-    const staged = await runIsolatedProcess({
-      executablePath: gitExecutable,
-      argumentsList: ["--no-pager", "diff", "--cached", "--"],
-      workingDirectoryPath: input.workingDirectoryPath,
-      timeoutSeconds: 20,
-    });
-    diffResult = {
-      ...unstaged,
-      exitCode: 0,
-      standardOutput: `${staged.standardOutput}\n${unstaged.standardOutput}`.trim(),
-    };
+    input.abortSignal?.throwIfAborted();
+    if (result.timedOut) throw new Error("Git timed out. Review was not sent.");
+    if (result.outputTruncated) throw new Error("Git output too large. Narrow the review directory.");
+    if (allowMissing && result.exitCode === 1) return null;
+    if (result.exitCode !== 0) throw new Error(`Git ${argumentsList[0]} failed. Check the repository and base branch. Review was not sent.`);
+    return result.standardOutput.trimEnd();
+  };
+
+  const status = await git(["status", "--short", "--", "."]);
+  const options = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--relative"];
+  const head = await git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], true);
+  let changes: string | null;
+  let comparison: string;
+  if (base || head) {
+    comparison = base ? `${base}...HEAD (commits only)` : "working tree vs HEAD";
+    changes = await git([...options, base ? `${base}...HEAD` : "HEAD", "--", "."]);
+  } else {
+    // Только ещё не созданная ветка допускает сравнение без HEAD.
+    const reference = await git(["symbolic-ref", "HEAD"]);
+    if (!reference?.startsWith("refs/heads/") ||
+        await git(["show-ref", "--verify", "--quiet", reference], true) !== null) {
+      throw new Error("Cannot resolve HEAD.");
+    }
+    comparison = "initial staged and unstaged changes";
+    changes = [await git([...options, "--cached", "--", "."]), await git([...options, "--", "."])]
+      .filter(Boolean).join("\n");
   }
-
-  const statusText = statusResult.standardOutput.trim() || "(clean working tree)";
-  let rawDiffText = diffResult.standardOutput.trim();
-  let truncationNotice = "";
-
-  if (rawDiffText.length > MAXIMUM_CAPTURED_DIFF_CHARACTERS) {
-    rawDiffText = rawDiffText.slice(0, MAXIMUM_CAPTURED_DIFF_CHARACTERS);
-    truncationNotice = `\n\n[Diff truncated at ${MAXIMUM_CAPTURED_DIFF_CHARACTERS} characters]`;
+  if ((changes?.length ?? 0) + (status?.length ?? 0) > MAXIMUM_CAPTURED_DIFF_CHARACTERS) {
+    throw new Error("Git changes exceed 120000 characters. Narrow the review directory.");
   }
-
   return [
-    `GIT STATUS (${safeBaseBranch ? `base: ${safeBaseBranch}` : "working tree vs HEAD"}):`,
-    statusText,
-    "",
-    "GIT DIFF:",
-    rawDiffText.length > 0 ? `${rawDiffText}${truncationNotice}` : "(no tracked file diffs found)",
+    `GIT STATUS (${comparison}, untracked content excluded):`, status || "(clean working tree)",
+    "", "GIT DIFF:", changes || "(no tracked file diffs found)",
   ].join("\n");
 }

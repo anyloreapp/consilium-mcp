@@ -12,7 +12,7 @@ interface SecretPatternRule {
 const SECRET_PATTERN_RULES: SecretPatternRule[] = [
   {
     // Приватные ключи PEM (RSA, EC, OPENSSH, PRIVATE KEY)
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
     replacement: "[REDACTED_PRIVATE_KEY]",
   },
   {

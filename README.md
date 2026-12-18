@@ -1,6 +1,6 @@
 # Consilium MCP (`consilium-mcp`)
 
-Universal peer-review and second-opinion **MCP Server & MCP App UI (`SEP-1865`)** connecting **Google Antigravity**, **OpenAI Codex / ChatGPT**, and **Anthropic Claude** — powered directly by your existing subscriptions (`codex`, `claude`, `agy` CLIs) with zero duplicate API billing.
+MCP server and interactive panel for peer review through the installed Codex, Claude Code and Antigravity CLIs. Each CLI uses its own credentials, quota and billing rules.
 
 Part of the [anylore.app](https://anylore.app) open-source ecosystem.
 
@@ -8,17 +8,14 @@ Part of the [anylore.app](https://anylore.app) open-source ecosystem.
 
 ## Key Capabilities
 
-- **Identical UI across every MCP Apps client:** Ships a self-contained `@modelcontextprotocol/ext-apps` widget (`ui://consilium/panel.html`, `text/html;profile=mcp-app`) that renders natively inside **Antigravity** (inline + side pane + composer pill), **Codex / ChatGPT Desktop**, and **Claude Desktop**, plus a `127.0.0.1` web fallback for terminal TUI sessions.
-- **Pick the exact reviewer model & reasoning effort:** Dynamically reads your installed CLIs (`gpt-6.3-astra`, `gpt-6.2-sol`, `opus`, `sonnet`, `gemini-4-neon-xhigh`, `gemini-4-carbon-high`, etc.) and validates effort levels (`low` through `ultra` / `persistent`).
-- **Parallel Council Mode:** Fan out any architecture plan, bug hypothesis, or server-captured `git diff` to **2+ models simultaneously** and compare independent verdicts side by side.
-- **Server-Side `git_diff` Collection:** In `git_diff` mode, `consilium-mcp` captures and sanitizes `git status` + `git diff` directly on the server before dispatching, so even strictly locked-down reviewers without shell execution (`claude --restricted`, `agy` with `command(*)` denied) review the exact diff cleanly.
-- **Transparent Windows ↔ WSL Bridge:** Running Antigravity or Codex Desktop on Windows while Claude Code lives in WSL2? `consilium-mcp` automatically discovers WSL binaries, translates Windows/UNC paths (`D:\...` and `\\wsl.localhost\...`), and forwards anti-recursion guards via `WSLENV`.
-- **Engine-Enforced Read-Only & Cycle Protection:**
-  - **Codex CLI:** `codex exec --sandbox read-only --ephemeral --ignore-user-config`
-  - **Claude Code CLI:** `claude -p --safe-mode --restricted --permission-mode plan --tools Read,Grep,Glob`
-  - **Antigravity CLI:** `agy --mode plan --disable-slash-commands --settings` with explicit `permissions.deny: ["write_file(*)", "command(*)", "mcp(*)"]`
-  - **Cycle Guard:** `CONSILIUM_REVIEW_CHAIN` blocks `A -> B -> A` ping-pong loops at the process level while allowing intentional multi-hop chains (`Antigravity -> Codex -> Claude`).
-  - **Secret Redaction:** Masks API keys, tokens, PEM blocks, and `.env` secrets before sending review briefs or diffs.
+- **Manual approval for every review.** The server presents one [MCP form](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) per request, including every council member, model, effort, directory, masking status and estimated input size. The checkbox starts unchecked. Declining, cancelling, timing out or using a host without form elicitation blocks dispatch. Only use a trusted client that presents the form to a person. Do not configure automatic approval hooks.
+- **Usage in chat.** Each result includes the selected recipient and model, and the CLI's input and output token counts when available. Estimates use UTF-8 bytes divided by three for the visible prompt and response. They exclude additional file reads, hidden prompts, reasoning and tool calls. Failed runs without counters have unknown usage. These figures are not invoices.
+- **Model selection.** Codex uses configuration and model cache data, Claude uses a built-in alias list, and Antigravity queries the CLI with a fallback catalog. Choose an explicit model for Antigravity. A provider may resolve an alias internally.
+- **Panel.** The embedded MCP App uses the host locale. Browser language is the fallback, with Russian and English translations. Optional host capabilities control chat actions. A local web panel manages preferences only. It cannot approve or launch a review.
+- **Scope.** The server uses MCP filesystem roots when advertised. Otherwise set `CONSILIUM_ALLOWED_ROOTS` to absolute project directories separated by the platform path delimiter, or start the server in the intended project. The server rejects the home directory and filesystem roots. Only review trusted worktrees. CLI read-only modes limit changes but do not prevent every read.
+- **Git.** Local mode compares tracked files against HEAD inside the review directory. An explicit base compares committed changes from the merge base to HEAD. Untracked names can appear in status. Failed or oversized comparisons stop the review.
+- **Privacy.** Settings live under `CONSILIUM_HOME` (default `~/.consilium`). History is stored per project, without prompts, responses or absolute paths. Old previews are ignored and dropped on the next settings save. Masking is best effort. Never submit sensitive workspaces solely on the strength of a pattern filter.
+- **Council.** Select two or three distinct reviewers. A single shared snapshot is approved before dispatch. Retry and follow-up requests require fresh confirmation. The server limits concurrent review processes to three per registry.
 
 ---
 
@@ -31,7 +28,7 @@ pnpm dlx consilium-mcp init
 # (or: npx consilium-mcp init)
 ```
 
-Build from source (requires Node.js 20+ and `pnpm`):
+Build and test with Node.js 24 and pnpm 12.29.0. The packaged server supports Node.js 20.19+, 22.13+ and 24+ as specified in package.json.
 
 ```bash
 pnpm install
@@ -50,9 +47,11 @@ node ./dist/index.js init
 | `consilium-mcp init` | Auto-register `consilium` MCP server & skill in Antigravity, Codex, and Claude |
 | `consilium-mcp doctor` | Check installed CLIs, auth status, WSL bridges, and available models |
 | `consilium-mcp ui [--port 4747]` | Open the same selector UI on `http://127.0.0.1:4747` for terminal CLIs |
-| `consilium-mcp uninstall` | Cleanly remove registrations (restorable `.consilium.bak` backups are kept) |
+| `consilium-mcp uninstall` | Remove registrations and unchanged managed files. Keep backups, modified files and runtime data |
 
 ---
+
+The installer validates client documents before applying changes. It keeps the initial `.consilium.bak` and uses unique names for subsequent backups. Restart the client after updating the runtime. Older plugin files without ownership records are preserved.
 
 ## MCP Tools Exposed
 

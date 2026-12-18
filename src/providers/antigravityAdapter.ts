@@ -1,3 +1,4 @@
+import { readTokenUsage } from "./reviewUsage.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,13 +6,13 @@ import { translateWindowsPathToWslPath } from "../security/pathGuard.js";
 import { runIsolatedProcess } from "../security/processRunner.js";
 import type {
   ModelDescriptor,
+  ReviewerSelection,
   ProviderAvailabilityStatus,
   ProviderStatusReport,
   SingleReviewResult,
 } from "../types.js";
 import {
   buildWslBridgeEnvironment,
-  composeUnifiedReviewPrompt,
   discoverExecutableInWsl,
   isExecutableFile,
   locateNativeExecutableInPath,
@@ -60,7 +61,7 @@ const REFERENCE_ANTIGRAVITY_MODELS: ModelDescriptor[] = [
   },
 ];
 
-async function discoverAntigravityExecutable(): Promise<DiscoveredExecutable | null> {
+async function discoverAntigravityExecutable(abortSignal?: AbortSignal): Promise<DiscoveredExecutable | null> {
   const inPath = locateNativeExecutableInPath("agy");
   if (inPath) {
     return { executablePath: inPath, executionBridge: "native", wslDistributionName: null };
@@ -92,7 +93,7 @@ async function discoverAntigravityExecutable(): Promise<DiscoveredExecutable | n
     }
   }
 
-  return discoverExecutableInWsl("agy");
+  return discoverExecutableInWsl("agy", abortSignal);
 }
 
 function parseAntigravityModelsList(rawOutput: string): ModelDescriptor[] {
@@ -124,6 +125,16 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "antigravity" as const;
   public readonly displayName = "Google Antigravity";
 
+  public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
+    if (!selection.model) throw new Error("Choose an explicit Antigravity model before review.");
+    const fixed = /orchestrator|-(low|medium|high|xhigh|max)$/i.test(selection.model);
+    const effort = fixed ? "" : selection.effort;
+    if (effort && !ANTIGRAVITY_SUPPORTED_EFFORTS.includes(effort)) {
+      throw new Error(`Unsupported Antigravity effort '${effort}'.`);
+    }
+    return { ...selection, effort };
+  }
+
   public async detectStatus(): Promise<ProviderStatusReport> {
     const discovered = await discoverAntigravityExecutable();
     const installHint =
@@ -154,7 +165,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
           argumentsList: [
             "-d",
             discovered.wslDistributionName,
-            "--",
+            "--exec",
             discovered.executablePath,
             ...argumentsList,
           ],
@@ -164,6 +175,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
       }
       return runIsolatedProcess({
         executablePath: discovered.executablePath,
+        provider: this.provider,
         argumentsList,
         workingDirectoryPath: os.tmpdir(),
         timeoutSeconds,
@@ -247,7 +259,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
 
   public async executeReview(input: ProviderReviewExecutionInput): Promise<SingleReviewResult> {
     const startedAt = Date.now();
-    const discovered = await discoverAntigravityExecutable();
+    const discovered = await discoverAntigravityExecutable(input.abortSignal);
 
     if (!discovered) {
       return {
@@ -265,45 +277,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
       };
     }
 
-    const resolvedModel = input.requestedModel.trim();
-    const normalizedEffort = input.requestedEffort.trim().toLowerCase();
-
-    if (normalizedEffort.length > 0) {
-      if (!ANTIGRAVITY_SUPPORTED_EFFORTS.includes(normalizedEffort)) {
-        return {
-          provider: this.provider,
-          requestedModel: input.requestedModel,
-          resolvedModel: resolvedModel || "default",
-          effort: normalizedEffort,
-          mode: input.mode,
-          succeeded: false,
-          durationMilliseconds: Date.now() - startedAt,
-          redactedSecretsCount: input.redactedSecretsCount,
-          responseText: "",
-          diagnosticNotice: null,
-          errorMessage: `Invalid Antigravity effort '${normalizedEffort}'. Valid levels: ${ANTIGRAVITY_SUPPORTED_EFFORTS.join(", ")}.`,
-        };
-      }
-      if (/orchestrator/i.test(resolvedModel)) {
-        return {
-          provider: this.provider,
-          requestedModel: input.requestedModel,
-          resolvedModel,
-          effort: normalizedEffort,
-          mode: input.mode,
-          succeeded: false,
-          durationMilliseconds: Date.now() - startedAt,
-          redactedSecretsCount: input.redactedSecretsCount,
-          responseText: "",
-          diagnosticNotice: null,
-          errorMessage: `Effort override '${normalizedEffort}' cannot be combined with Orchestrator model '${resolvedModel}'. Omit effort.`,
-        };
-      }
-    }
-
-    const shouldPassEffortFlag =
-      normalizedEffort.length > 0 &&
-      !/-(low|medium|high|xhigh|max)$/i.test(resolvedModel);
+    const { requestedModel: resolvedModel, requestedEffort: normalizedEffort, promptText } = input;
 
     // Создаём изолированную временную директорию с правами 0700 (mkdtempSync) и файл с флагом wx (0600),
     // чтобы исключить атаки через симлинки во временном каталоге ОС
@@ -348,15 +322,9 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
       if (resolvedModel.length > 0) {
         agyArguments.push("--model", resolvedModel);
       }
-      if (shouldPassEffortFlag) {
+      if (normalizedEffort) {
         agyArguments.push("--effort", normalizedEffort);
       }
-
-      const promptText = composeUnifiedReviewPrompt({
-        mode: input.mode,
-        sanitizedBrief: input.sanitizedBrief,
-        filePaths: input.filePaths,
-      });
 
       const streamJsonInputLine = `${JSON.stringify({
         event: "user",
@@ -376,24 +344,25 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
             discovered.wslDistributionName,
             "--cd",
             wslDirectoryPath,
-            "--",
+            "--exec",
             discovered.executablePath,
             ...agyArguments,
           ],
           workingDirectoryPath: input.workingDirectoryPath,
           standardInputText: streamJsonInputLine,
           environmentOverrides: buildWslBridgeEnvironment(input.childRecursionEnvironment),
-          timeoutSeconds: input.timeoutSeconds + 15,
+          timeoutSeconds: input.timeoutSeconds,
           abortSignal: input.abortSignal,
         });
       } else {
         executionResult = await runIsolatedProcess({
           executablePath: discovered.executablePath,
+          provider: this.provider,
           argumentsList: agyArguments,
           workingDirectoryPath: input.workingDirectoryPath,
           standardInputText: streamJsonInputLine,
           environmentOverrides: input.childRecursionEnvironment,
-          timeoutSeconds: input.timeoutSeconds + 15,
+          timeoutSeconds: input.timeoutSeconds,
           abortSignal: input.abortSignal,
         });
       }
@@ -414,14 +383,15 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
         };
       }
 
-      let terminalResult: { status?: string; response?: string; error?: string } | null = null;
+      if (executionResult.outputTruncated) throw new Error("Antigravity event stream truncated.");
+      let terminalResult: { status?: string; response?: string; error?: string; usage?: unknown } | null = null;
       for (const rawLine of executionResult.standardOutput.split(/\r?\n/)) {
         const trimmedLine = rawLine.trim();
         if (trimmedLine.length === 0) continue;
         try {
           const parsedEvent = JSON.parse(trimmedLine) as {
             event?: string;
-            result?: { status?: string; response?: string; error?: string };
+            result?: { status?: string; response?: string; error?: string; usage?: unknown };
           };
           if (parsedEvent.event === "result" && parsedEvent.result) {
             terminalResult = parsedEvent.result;
@@ -434,7 +404,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
       const diagnosticNotice = executionResult.standardError.trim() || null;
 
       if (terminalResult) {
-        if (terminalResult.status === "SUCCESS" && (terminalResult.response ?? "").trim().length > 0) {
+        if (executionResult.exitCode === 0 && terminalResult.status === "SUCCESS" && (terminalResult.response ?? "").trim().length > 0) {
           return {
             provider: this.provider,
             requestedModel: input.requestedModel,
@@ -442,6 +412,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
             effort: normalizedEffort,
             mode: input.mode,
             succeeded: true,
+            tokenUsage: readTokenUsage(terminalResult.usage),
             durationMilliseconds: executionResult.durationMilliseconds,
             redactedSecretsCount: input.redactedSecretsCount,
             responseText: (terminalResult.response ?? "").trim(),
@@ -461,6 +432,7 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
           redactedSecretsCount: input.redactedSecretsCount,
           responseText: "",
           diagnosticNotice,
+          tokenUsage: readTokenUsage(terminalResult.usage),
           errorMessage:
             terminalResult.error ??
             `Antigravity review failed with status ${terminalResult.status ?? "UNKNOWN"}.`,
@@ -480,7 +452,6 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
         diagnosticNotice,
         errorMessage:
           executionResult.standardError.trim() ||
-          executionResult.standardOutput.trim() ||
           `Antigravity CLI exited with code ${executionResult.exitCode}.`,
       };
     } finally {

@@ -1,6 +1,28 @@
 import { spawn } from "node:child_process";
 
+function buildProcessEnvironment(provider?: IsolatedProcessOptions["provider"]): NodeJS.ProcessEnv {
+  const permitted = new Set([
+    "HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "TERM", "TMP", "TEMP", "TMPDIR",
+    "SYSTEMROOT", "WINDIR", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES",
+    "PROGRAMDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "USERNAME", "WSL_DISTRO_NAME", "WSL_INTEROP",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+  ]);
+  // Авторизационные данные одного провайдера не нужны Git и другим рецензентам.
+  if (provider === "codex") {
+    permitted.add("OPENAI_API_KEY");
+    permitted.add("CODEX_API_KEY");
+  }
+  if (provider === "claude") {
+    permitted.add("ANTHROPIC_API_KEY");
+    permitted.add("CLAUDE_CODE_OAUTH_TOKEN");
+  }
+  if (provider === "antigravity") permitted.add("GEMINI_API_KEY");
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => permitted.has(name.toUpperCase())));
+}
+
 export interface IsolatedProcessOptions {
+  provider?: "codex" | "claude" | "antigravity";
   executablePath: string;
   argumentsList: string[];
   workingDirectoryPath: string;
@@ -17,6 +39,7 @@ export interface IsolatedProcessResult {
   standardError: string;
   timedOut: boolean;
   aborted: boolean;
+  outputTruncated: boolean;
   durationMilliseconds: number;
 }
 
@@ -36,6 +59,7 @@ function terminateProcessTree(processIdentifier: number | undefined): void {
         ["/PID", String(processIdentifier), "/T", "/F"],
         { stdio: "ignore", windowsHide: true },
       );
+      killer.on("error", () => undefined);
       killer.unref();
     } catch {
       // Игнорируем ошибку, если процесс уже завершился
@@ -62,6 +86,7 @@ function terminateProcessTree(processIdentifier: number | undefined): void {
 export async function runIsolatedProcess(
   options: IsolatedProcessOptions,
 ): Promise<IsolatedProcessResult> {
+  options.abortSignal?.throwIfAborted();
   const startedAt = Date.now();
   const maximumOutputBytes = options.maximumOutputBytes ?? 8 * 1024 * 1024;
   const isPosix = process.platform !== "win32";
@@ -70,11 +95,12 @@ export async function runIsolatedProcess(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let outputTruncated = false;
 
     const childProcess = spawn(options.executablePath, options.argumentsList, {
       cwd: options.workingDirectoryPath,
       env: {
-        ...process.env,
+        ...buildProcessEnvironment(options.provider),
         ...options.environmentOverrides,
       },
       stdio: ["pipe", "pipe", "pipe"],
@@ -89,6 +115,7 @@ export async function runIsolatedProcess(
 
     // Немедленно начинаем дренировать stdout и stderr до записи промпта в stdin
     childProcess.stdout.on("data", (chunk: Buffer) => {
+      if (stdoutLength + chunk.length > maximumOutputBytes) outputTruncated = true;
       if (stdoutLength < maximumOutputBytes) {
         const remaining = maximumOutputBytes - stdoutLength;
         const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
@@ -153,6 +180,7 @@ export async function runIsolatedProcess(
         standardError: Buffer.concat(stderrChunks).toString("utf8"),
         timedOut,
         aborted,
+        outputTruncated,
         durationMilliseconds: Date.now() - startedAt,
       });
     });

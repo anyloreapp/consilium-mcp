@@ -37,7 +37,7 @@
   ],
   "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": ">=20.0.0"
+    "node": "^20.19.0 || ^22.13.0 || >=24"
   },
   "scripts": {
     "build:ui": "vite build",
@@ -50,10 +50,13 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "proper-lockfile": "4.1.2",
+    "toml-eslint-parser": "1.0.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "@types/proper-lockfile": "^4.1.4",
     "tsup": "^9.0.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",

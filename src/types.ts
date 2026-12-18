@@ -46,20 +46,20 @@ export interface PersistedReviewHistoryEntry {
   identifier: string;
   createdAtIso: string;
   mode: ReviewMode;
-  workingDirectoryPath: string;
   provider: ProviderIdentifier;
   requestedModel: string;
   resolvedModel: string;
   effort: string;
   durationMilliseconds: number;
   succeeded: boolean;
-  summaryPreview: string;
+  tokenUsage?: ReviewTokenUsage;
 }
 
 export interface PersistedConsiliumState {
   selectionMode: "single" | "council";
   activeReviewer: ReviewerSelection;
   councilReviewers: ReviewerSelection[];
+  reviewerPreferences: ReviewerSelection[];
   preferredReviewMode: ReviewMode;
   redactSecrets: boolean;
   maximumRecursionDepth: number;
@@ -79,7 +79,15 @@ export interface ReviewExecutionRequest {
   timeoutSeconds?: number;
 }
 
+export interface ReviewTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  source: "estimated" | "cli";
+}
+
 export interface SingleReviewResult {
+  tokenUsage?: ReviewTokenUsage;
+  reportedModel?: string;
   provider: ProviderIdentifier;
   requestedModel: string;
   resolvedModel: string;

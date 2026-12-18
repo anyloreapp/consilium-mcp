@@ -1,6 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { selectionSchema } from "../reviewSchemas.js";
 import http from "node:http";
-import { ConsiliumProviderRegistry } from "../providers/providerRegistry.js";
-import type { PersistedConsiliumState } from "../types.js";
+import { ConsiliumProviderRegistry, ReviewerUnavailableError } from "../providers/providerRegistry.js";
 import { loadBundledUiHtmlContent } from "./mcpServer.js";
 import { ConsiliumStateStore } from "./stateStore.js";
 
@@ -14,6 +15,8 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
 }> {
   const stateStore = new ConsiliumStateStore();
   const registry = new ConsiliumProviderRegistry(stateStore);
+  const sessionToken = randomBytes(32).toString("hex");
+  let host = "";
 
   const readJsonBody = (request: http.IncomingMessage): Promise<unknown> =>
     new Promise((resolve, reject) => {
@@ -44,13 +47,26 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       const method = request.method ?? "GET";
       const urlPath = (request.url ?? "/").split("?")[0];
 
+      response.setHeader("Cache-Control", "no-store");
+      response.setHeader("X-Content-Type-Options", "nosniff");
+      response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+      if (request.headers.host !== host ||
+          (request.headers.origin !== undefined && request.headers.origin !== "http://" + host) ||
+          (method === "POST" && request.headers.origin !== "http://" + host)) {
+        response.writeHead(403).end();
+        return;
+      }
       if (method === "GET" && urlPath === "/") {
-        const html = loadBundledUiHtmlContent();
+        const html = loadBundledUiHtmlContent().replace(/<head>|<body>/, (tag) => `${tag}<meta name="consilium-session" content="${sessionToken}">`);
         response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         response.end(html);
         return;
       }
 
+      if (request.headers["x-consilium-session"] !== sessionToken) {
+        response.writeHead(403).end();
+        return;
+      }
       if (method === "GET" && urlPath === "/api/state") {
         const providers = await registry.listProviderStatuses(false);
         const state = stateStore.loadState();
@@ -68,22 +84,17 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       }
 
       if (method === "POST" && urlPath === "/api/save") {
-        const body = (await readJsonBody(request)) as Partial<PersistedConsiliumState>;
-        const updatedState = stateStore.updateState((current) => ({
-          ...current,
-          selectionMode: body.selectionMode ?? current.selectionMode,
-          activeReviewer: body.activeReviewer ?? current.activeReviewer,
-          councilReviewers:
-            Array.isArray(body.councilReviewers) && body.councilReviewers.length > 0
-              ? body.councilReviewers
-              : current.councilReviewers,
-          preferredReviewMode: body.preferredReviewMode ?? current.preferredReviewMode,
-          redactSecrets:
-            typeof body.redactSecrets === "boolean"
-              ? body.redactSecrets
-              : current.redactSecrets,
-        }));
-        const providers = await registry.listProviderStatuses(false);
+        if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
+          response.writeHead(415).end();
+          return;
+        }
+        const body = selectionSchema.safeParse(await readJsonBody(request).catch(() => null));
+        if (!body.success) {
+          response.writeHead(400).end();
+          return;
+        }
+        const updatedState = await registry.savePanelSelection(body.data);
+        const providers = registry.getCachedStatuses();
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         response.end(JSON.stringify({ viewType: "panel", providers, state: updatedState }));
         return;
@@ -92,6 +103,11 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ error: "Not found" }));
     } catch (serverError) {
+      if (serverError instanceof ReviewerUnavailableError) {
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: serverError.message }));
+        return;
+      }
       const diagnosticMessage =
         serverError instanceof Error ? serverError.message : String(serverError);
       process.stderr.write(`[consilium-mcp ui] Request error: ${diagnosticMessage}\n`);
@@ -106,6 +122,7 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       const address = server.address();
       const boundPort =
         typeof address === "object" && address ? address.port : requestedPort;
+      host = `127.0.0.1:${boundPort}`;
       resolve({
         url: `http://127.0.0.1:${boundPort}`,
         server,

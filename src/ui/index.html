@@ -3,107 +3,72 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Consilium MCP — Cross-Review Control Panel</title>
+    <title>Consilium MCP</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div id="consilium-root" class="consilium-shell">
-      <header class="header-bar">
-        <div class="brand-group">
-          <div class="brand-icon" aria-hidden="true">⚖</div>
-          <div>
-            <div class="brand-title-row">
-              <h1 class="brand-title">Consilium MCP</h1>
-              <span id="host-badge" class="pill-badge subtle">Connecting…</span>
-            </div>
-            <p class="brand-subtitle">
-              Universal read-only peer review across Codex/ChatGPT, Claude &amp; Antigravity
-            </p>
-          </div>
-        </div>
-        <button id="refresh-button" type="button" class="ghost-button" title="Re-scan installed CLIs">
-          ↻ Refresh
+    <main>
+      <header>
+        <svg class="logo" viewBox="0 0 36 36" aria-hidden="true">
+          <path d="M10 12h16L18 26z" fill="none" stroke="currentColor" stroke-width="2.1"/>
+          <circle cx="10" cy="12" r="4" fill="#98b9ff"/>
+          <circle cx="26" cy="12" r="4" fill="#70ddbd"/>
+          <circle cx="18" cy="26" r="4" fill="#ffd18c"/>
+        </svg>
+        <div class="brand"><h1>Consilium MCP</h1><span id="host-badge"></span></div>
+        <button id="refresh-button" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-3-6.7L21 8m0-6v6h-6"/>
+          </svg>
+          <span data-label="refresh"></span>
         </button>
       </header>
-
-      <section id="result-banner" class="result-card hidden" aria-live="polite"></section>
-
-      <section class="control-card">
-        <div class="segmented-row">
-          <div class="segmented-control" role="tablist" aria-label="Selection mode">
-            <button id="tab-single" type="button" class="segment-button active" data-mode="single">
-              Single Reviewer
-            </button>
-            <button id="tab-council" type="button" class="segment-button" data-mode="council">
-              Council (2+ Parallel)
-            </button>
+      <section id="result-banner" hidden aria-live="polite"></section>
+      <section class="settings">
+        <div class="bar">
+          <div class="tabs">
+            <button type="button" id="tab-single" data-label="single"></button>
+            <button type="button" id="tab-council" data-label="council"></button>
           </div>
-          <span id="save-indicator" class="save-status">Synced</span>
+          <span id="save-indicator" role="status"></span>
         </div>
-
-        <div id="single-selector-panel" class="form-grid">
-          <div class="field-block">
-            <label for="provider-select">Target Provider</label>
-            <select id="provider-select"></select>
-            <div id="provider-health-hint" class="field-hint"></div>
-          </div>
-
-          <div class="field-row-two">
-            <div class="field-block">
-              <label for="model-select">Model</label>
-              <select id="model-select"></select>
-            </div>
-            <div class="field-block">
-              <label for="effort-select">Reasoning Effort</label>
-              <select id="effort-select"></select>
-            </div>
-          </div>
+        <div class="reviewer-table">
+          <table id="reviewers" aria-labelledby="tab-single">
+            <thead>
+              <tr>
+                <th scope="col" data-label="provider"></th>
+                <th scope="col" data-label="model"></th>
+                <th scope="col" data-label="effort"></th>
+                <th scope="col" data-label="status"></th>
+                <th scope="col"><span class="visually-hidden" data-label="details"></span></th>
+              </tr>
+            </thead>
+            <tbody id="provider-rows"></tbody>
+          </table>
         </div>
-
-        <div id="council-selector-panel" class="council-list hidden"></div>
-
-        <div class="field-row-two top-gap">
-          <div class="field-block">
-            <label for="mode-select">Review Workflow</label>
+        <p id="selection-notice" role="status" hidden></p>
+        <div class="preferences">
+          <label><span data-label="workflow"></span>
             <select id="mode-select">
-              <option value="verify_conclusions">Verify My Conclusions / Code</option>
-              <option value="independent_opinion">Ask Reviewer First, Verify Locally</option>
-              <option value="git_diff">Review Uncommitted Git Diff</option>
+              <option value="verify_conclusions" data-label="verify"></option>
+              <option value="independent_opinion" data-label="independent"></option>
+              <option value="git_diff" data-label="diff"></option>
             </select>
-          </div>
-          <div class="field-block checkbox-block">
-            <label class="checkbox-label">
-              <input id="redact-checkbox" type="checkbox" checked />
-              <span>Auto-redact API keys &amp; secrets</span>
-            </label>
-            <div class="field-hint">Read-only sandbox &amp; cycle guard always enforced</div>
-          </div>
+          </label>
+          <label class="redaction"><input id="redact-checkbox" type="checkbox" checked /><span data-label="redact"></span></label>
         </div>
-
-        <div class="action-bar">
-          <button id="attach-pill-button" type="button" class="secondary-button hidden">
-            📌 Attach Pill to Next Message
-          </button>
-          <button id="clear-pill-button" type="button" class="ghost-button hidden">
-            Clear Pill
-          </button>
-          <button id="run-now-button" type="button" class="primary-button hidden">
-            ▶ Run Review in Chat
-          </button>
+        <p id="approval" data-label="approval"></p>
+        <div class="actions">
+          <button id="attach-pill-button" type="button" hidden data-label="attach"></button>
+          <button id="clear-pill-button" type="button" hidden data-label="clear"></button>
+          <button id="run-now-button" type="button" hidden data-label="run"></button>
         </div>
       </section>
-
-      <section class="providers-overview">
-        <h2 class="section-heading">Installed Providers</h2>
-        <div id="providers-cards" class="providers-grid"></div>
+      <section id="history-section" hidden>
+        <h2 data-label="history"></h2>
+        <div id="history-list"></div>
       </section>
-
-      <section id="history-section" class="providers-overview hidden">
-        <h2 class="section-heading">Recent Cross-Reviews</h2>
-        <div id="history-list" class="history-list"></div>
-      </section>
-    </div>
-
+    </main>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

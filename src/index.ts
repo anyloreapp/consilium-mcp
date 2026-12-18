@@ -46,7 +46,7 @@ async function main(): Promise<void> {
   }
 
   if (subcommand === "init") {
-    const reports = runConsiliumInstaller({ removeLegacySkills: true });
+    const reports = runConsiliumInstaller();
     process.stdout.write("Consilium MCP — Client Integration Summary\n");
     process.stdout.write("==========================================\n");
     for (const report of reports) {

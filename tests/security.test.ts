@@ -114,7 +114,7 @@ describe("pathGuard", () => {
     const projectDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "consilium_path_test_"));
     try {
       const validated = validateWorkingDirectoryPath(projectDirectory);
-      expect(validated).toBe(path.resolve(projectDirectory));
+      expect(validated).toBe(fs.realpathSync.native(projectDirectory));
     } finally {
       fs.rmSync(projectDirectory, { recursive: true, force: true });
     }
