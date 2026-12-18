@@ -96,19 +96,34 @@ describe("pathGuard", () => {
 
 describe("redactor", () => {
   it("masks API keys, GitHub tokens, JWTs, PEM blocks, and .env secrets", () => {
+    const fakeOpenAiKey = ["sk-proj-", "A".repeat(16), "1234567890"].join("");
+    const fakeGoogleKey = ["AIza", "SyA", "1234567890".repeat(3), "12"].join("");
+    const fakeGitHubToken = ["ghp_", "1234567890abcdefghijklmnopqrstuv"].join("");
+    const fakeJwt = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      "c2lnbmF0dXJlMTIzNA",
+    ].join(".");
+    const fakePem = [
+      "-----BEGIN PRIVATE KEY-----",
+      "MIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=",
+      "-----END PRIVATE KEY-----",
+    ].join("\n");
+
     const rawBrief = [
-      "OPENAI_KEY = sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
-      "GOOGLE = AIzaSyA12345678901234567890123456789012",
-      "GH = ghp_1234567890abcdefghijklmnopqrstuv",
+      `OPENAI_KEY = ${fakeOpenAiKey}`,
+      `GOOGLE = ${fakeGoogleKey}`,
+      `GH = ${fakeGitHubToken}`,
       "DATABASE_PASSWORD=super_secret_password_99",
-      "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNA",
-      "-----BEGIN PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=\n-----END PRIVATE KEY-----",
+      `Authorization: Bearer ${fakeJwt}`,
+      fakePem,
       "Normal code: const identifier = 42;",
     ].join("\n");
 
     const { redactedText, redactionCount } = redactSensitiveSecrets(rawBrief);
     expect(redactionCount).toBeGreaterThanOrEqual(6);
-    expect(redactedText).not.toContain("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+    expect(redactedText).not.toContain(fakeOpenAiKey);
+    expect(redactedText).not.toContain(fakeGoogleKey);
     expect(redactedText).not.toContain("super_secret_password_99");
     expect(redactedText).not.toContain("MIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=");
     expect(redactedText).toContain("const identifier = 42;");

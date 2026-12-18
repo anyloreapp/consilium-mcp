@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -306,11 +305,12 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
       normalizedEffort.length > 0 &&
       !/-(low|medium|high|xhigh|max)$/i.test(resolvedModel);
 
-    // Сессионный JSON настроек жёстко блокирует запись файлов, запуск команд и MCP (Deny > Ask > Allow)
-    const hostSettingsFilePath = path.join(
-      os.tmpdir(),
-      `consilium_agy_ro_${crypto.randomUUID()}.json`,
+    // Создаём изолированную временную директорию с правами 0700 (mkdtempSync) и файл с флагом wx (0600),
+    // чтобы исключить атаки через симлинки во временном каталоге ОС
+    const privateTemporaryDirectoryPath = fs.mkdtempSync(
+      path.join(os.tmpdir(), "consilium-agy-"),
     );
+    const hostSettingsFilePath = path.join(privateTemporaryDirectoryPath, "settings.json");
     const readOnlySettings = {
       agentMode: "plan",
       toolPermission: "request-review",
@@ -319,7 +319,11 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
         deny: ["write_file(*)", "command(*)", "mcp(*)"],
       },
     };
-    fs.writeFileSync(hostSettingsFilePath, JSON.stringify(readOnlySettings, null, 2), "utf8");
+    fs.writeFileSync(hostSettingsFilePath, JSON.stringify(readOnlySettings, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
 
     try {
       const targetSettingsPath =
@@ -480,12 +484,10 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
           `Antigravity CLI exited with code ${executionResult.exitCode}.`,
       };
     } finally {
-      if (fs.existsSync(hostSettingsFilePath)) {
-        try {
-          fs.unlinkSync(hostSettingsFilePath);
-        } catch {
-          // Игнорируем ошибку удаления временного конфига
-        }
+      try {
+        fs.rmSync(privateTemporaryDirectoryPath, { recursive: true, force: true });
+      } catch {
+        // Игнорируем ошибку удаления временной директории
       }
     }
   }

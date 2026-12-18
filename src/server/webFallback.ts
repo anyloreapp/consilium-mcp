@@ -92,9 +92,11 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ error: "Not found" }));
     } catch (serverError) {
-      const message = serverError instanceof Error ? serverError.message : String(serverError);
+      const diagnosticMessage =
+        serverError instanceof Error ? serverError.message : String(serverError);
+      process.stderr.write(`[consilium-mcp ui] Request error: ${diagnosticMessage}\n`);
       response.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-      response.end(JSON.stringify({ error: message }));
+      response.end(JSON.stringify({ error: "Internal server error" }));
     }
   });
 

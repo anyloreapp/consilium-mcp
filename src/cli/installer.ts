@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -104,9 +105,35 @@ function materializeStableRuntimeEntry(): {
   };
 }
 
-function createFileBackupIfExists(filePath: string): void {
-  if (fs.existsSync(filePath)) {
-    fs.copyFileSync(filePath, `${filePath}.consilium.bak`);
+function readTextFileIfPresent(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch (readError) {
+    if ((readError as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw readError;
+  }
+}
+
+function writeTextFileAtomically(filePath: string, content: string): void {
+  const parentDirectory = path.dirname(filePath);
+  fs.mkdirSync(parentDirectory, { recursive: true });
+  const temporaryFilePath = path.join(
+    parentDirectory,
+    `.consilium.${process.pid}.${crypto.randomUUID()}.tmp`,
+  );
+  fs.writeFileSync(temporaryFilePath, content, {
+    encoding: "utf8",
+    mode: 0o600,
+    flag: "wx",
+  });
+  fs.renameSync(temporaryFilePath, filePath);
+}
+
+function writeBackupFromSnapshot(filePath: string, previousContent: string | null): void {
+  if (previousContent !== null) {
+    writeTextFileAtomically(`${filePath}.consilium.bak`, previousContent);
   }
 }
 
@@ -250,14 +277,13 @@ function installIntoCodex(
   }
 
   const configTomlPath = path.join(codexHome, "config.toml");
-  const existingToml = fs.existsSync(configTomlPath)
-    ? fs.readFileSync(configTomlPath, "utf8")
-    : "";
+  const existingSnapshot = readTextFileIfPresent(configTomlPath);
+  const existingToml = existingSnapshot ?? "";
   const hadConsilium = existingToml.includes("[mcp_servers.consilium]");
 
-  createFileBackupIfExists(configTomlPath);
+  writeBackupFromSnapshot(configTomlPath, existingSnapshot);
   const updatedToml = upsertCodexTomlMcpSection(existingToml, nodeCommandPath, entryScriptPath);
-  fs.writeFileSync(configTomlPath, updatedToml, "utf8");
+  writeTextFileAtomically(configTomlPath, updatedToml);
 
   const skillDirectory = path.join(codexHome, "skills", "consilium-review");
   fs.mkdirSync(skillDirectory, { recursive: true });
@@ -284,15 +310,14 @@ function upsertJsonMcpConfigFile(
   entryScriptPath: string,
 ): "installed" | "updated" {
   let rootObject: Record<string, unknown> = {};
-  if (fs.existsSync(jsonFilePath)) {
-    createFileBackupIfExists(jsonFilePath);
+  const existingJsonSnapshot = readTextFileIfPresent(jsonFilePath);
+  if (existingJsonSnapshot !== null) {
+    writeBackupFromSnapshot(jsonFilePath, existingJsonSnapshot);
     try {
-      rootObject = JSON.parse(fs.readFileSync(jsonFilePath, "utf8")) as Record<string, unknown>;
+      rootObject = JSON.parse(existingJsonSnapshot) as Record<string, unknown>;
     } catch {
       rootObject = {};
     }
-  } else {
-    fs.mkdirSync(path.dirname(jsonFilePath), { recursive: true });
   }
 
   const mcpServers =
@@ -307,7 +332,7 @@ function upsertJsonMcpConfigFile(
   };
   rootObject["mcpServers"] = mcpServers;
 
-  fs.writeFileSync(jsonFilePath, JSON.stringify(rootObject, null, 2), "utf8");
+  writeTextFileAtomically(jsonFilePath, JSON.stringify(rootObject, null, 2));
   return existed ? "updated" : "installed";
 }
 
@@ -401,33 +426,30 @@ export function runConsiliumUninstaller(): ClientInstallationReport[] {
 
   const codexHome = (process.env["CODEX_HOME"] ?? "").trim() || path.join(os.homedir(), ".codex");
   const codexToml = path.join(codexHome, "config.toml");
-  if (fs.existsSync(codexToml)) {
-    const current = fs.readFileSync(codexToml, "utf8");
-    if (current.includes("[mcp_servers.consilium]")) {
-      createFileBackupIfExists(codexToml);
-      fs.writeFileSync(codexToml, removeCodexTomlMcpSection(current), "utf8");
-      reports.push({
-        clientName: "OpenAI Codex / ChatGPT",
-        action: "removed",
-        targetLocation: codexToml,
-        details: "Removed [mcp_servers.consilium] section.",
-      });
-    }
+  const currentCodexToml = readTextFileIfPresent(codexToml);
+  if (currentCodexToml !== null && currentCodexToml.includes("[mcp_servers.consilium]")) {
+    writeBackupFromSnapshot(codexToml, currentCodexToml);
+    writeTextFileAtomically(codexToml, removeCodexTomlMcpSection(currentCodexToml));
+    reports.push({
+      clientName: "OpenAI Codex / ChatGPT",
+      action: "removed",
+      targetLocation: codexToml,
+      details: "Removed [mcp_servers.consilium] section.",
+    });
   }
   const codexSkill = path.join(codexHome, "skills", "consilium-review");
-  if (fs.existsSync(codexSkill)) {
-    fs.rmSync(codexSkill, { recursive: true, force: true });
-  }
+  fs.rmSync(codexSkill, { recursive: true, force: true });
 
   const claudeJson = path.join(os.homedir(), ".claude.json");
-  if (fs.existsSync(claudeJson)) {
+  const currentClaudeJson = readTextFileIfPresent(claudeJson);
+  if (currentClaudeJson !== null) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(claudeJson, "utf8")) as Record<string, unknown>;
+      const parsed = JSON.parse(currentClaudeJson) as Record<string, unknown>;
       const servers = parsed["mcpServers"] as Record<string, unknown> | undefined;
       if (servers && servers["consilium"]) {
-        createFileBackupIfExists(claudeJson);
+        writeBackupFromSnapshot(claudeJson, currentClaudeJson);
         delete servers["consilium"];
-        fs.writeFileSync(claudeJson, JSON.stringify(parsed, null, 2), "utf8");
+        writeTextFileAtomically(claudeJson, JSON.stringify(parsed, null, 2));
         reports.push({
           clientName: "Anthropic Claude Code",
           action: "removed",
@@ -440,9 +462,7 @@ export function runConsiliumUninstaller(): ClientInstallationReport[] {
     }
   }
   const claudeSkill = path.join(os.homedir(), ".claude", "skills", "consilium-review");
-  if (fs.existsSync(claudeSkill)) {
-    fs.rmSync(claudeSkill, { recursive: true, force: true });
-  }
+  fs.rmSync(claudeSkill, { recursive: true, force: true });
 
   return reports;
 }

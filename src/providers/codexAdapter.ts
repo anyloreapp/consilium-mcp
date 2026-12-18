@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -359,10 +358,10 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
           filePaths: input.filePaths,
         });
 
-    const hostOutputFilePath = path.join(
-      os.tmpdir(),
-      `consilium_codex_${crypto.randomUUID()}.txt`,
+    const privateTemporaryDirectoryPath = fs.mkdtempSync(
+      path.join(os.tmpdir(), "consilium-codex-"),
     );
+    const hostOutputFilePath = path.join(privateTemporaryDirectoryPath, "last_message.txt");
 
     try {
       const targetWorkingDirectory =
@@ -511,12 +510,10 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
         errorMessage: null,
       };
     } finally {
-      if (fs.existsSync(hostOutputFilePath)) {
-        try {
-          fs.unlinkSync(hostOutputFilePath);
-        } catch {
-          // Игнорируем ошибку очистки временного файла
-        }
+      try {
+        fs.rmSync(privateTemporaryDirectoryPath, { recursive: true, force: true });
+      } catch {
+        // Игнорируем ошибку очистки временной директории
       }
     }
   }
