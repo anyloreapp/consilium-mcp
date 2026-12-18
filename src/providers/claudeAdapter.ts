@@ -129,7 +129,7 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
         versionText: null,
         configuredDefaultModel: "sonnet",
         statusMessage: "Claude Code CLI (`claude`) was not found natively or in WSL.",
-        installHintCommand: "npm install -g @anthropic-ai/claude-code",
+        installHintCommand: "pnpm add -g @anthropic-ai/claude-code",
         models: CLAUDE_MODELS_CATALOG,
       };
     }

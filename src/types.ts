@@ -1,4 +1,4 @@
-// Доменные типы универсального сервера кросс-ревью AI Consilium (consilium-mcp)
+// Доменные типы универсального сервера кросс-ревью Consilium MCP (consilium-mcp)
 
 export type ProviderIdentifier = "codex" | "claude" | "antigravity";
 

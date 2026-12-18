@@ -240,7 +240,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
         versionText: null,
         configuredDefaultModel: configuredModel,
         statusMessage: "Codex CLI was not found on this machine.",
-        installHintCommand: "npm install -g @openai/codex",
+        installHintCommand: "pnpm add -g @openai/codex",
         models,
       };
     }
@@ -347,16 +347,11 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
     const effectiveEffort =
       normalizedEffort || matchedDescriptor?.defaultEffort || "medium";
 
-    const useBuiltInGitReview =
-      input.mode === "git_diff" && input.sanitizedBrief.trim().length === 0;
-
-    const promptText = useBuiltInGitReview
-      ? ""
-      : composeUnifiedReviewPrompt({
-          mode: input.mode,
-          sanitizedBrief: input.sanitizedBrief,
-          filePaths: input.filePaths,
-        });
+    const promptText = composeUnifiedReviewPrompt({
+      mode: input.mode,
+      sanitizedBrief: input.sanitizedBrief,
+      filePaths: input.filePaths,
+    });
 
     const privateTemporaryDirectoryPath = fs.mkdtempSync(
       path.join(os.tmpdir(), "consilium-codex-"),
@@ -402,16 +397,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
         codexArguments.push("-c", `model_reasoning_effort="${effectiveEffort}"`);
       }
 
-      if (useBuiltInGitReview) {
-        codexArguments.push("review");
-        if (input.gitBaseBranch && input.gitBaseBranch.trim().length > 0) {
-          codexArguments.push("--base", input.gitBaseBranch.trim());
-        } else {
-          codexArguments.push("--uncommitted");
-        }
-      } else {
-        codexArguments.push("-");
-      }
+      codexArguments.push("-");
 
       const executionResult =
         discovered.executionBridge === "wsl" && discovered.wslDistributionName
@@ -425,7 +411,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
                 ...codexArguments,
               ],
               workingDirectoryPath: input.workingDirectoryPath,
-              standardInputText: useBuiltInGitReview ? undefined : promptText,
+              standardInputText: promptText,
               environmentOverrides: buildWslBridgeEnvironment(input.childRecursionEnvironment),
               timeoutSeconds: input.timeoutSeconds,
               abortSignal: input.abortSignal,
@@ -434,7 +420,7 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
               executablePath: discovered.executablePath,
               argumentsList: codexArguments,
               workingDirectoryPath: input.workingDirectoryPath,
-              standardInputText: useBuiltInGitReview ? undefined : promptText,
+              standardInputText: promptText,
               environmentOverrides: input.childRecursionEnvironment,
               timeoutSeconds: input.timeoutSeconds,
               abortSignal: input.abortSignal,

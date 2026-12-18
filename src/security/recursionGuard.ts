@@ -2,7 +2,6 @@ import type { ProviderIdentifier } from "../types.js";
 
 export const REVIEW_CHAIN_ENVIRONMENT_VARIABLE = "CONSILIUM_REVIEW_CHAIN";
 export const REVIEW_DEPTH_ENVIRONMENT_VARIABLE = "CONSILIUM_REVIEW_DEPTH";
-export const LEGACY_ACTIVE_ENVIRONMENT_VARIABLE = "CROSS_REVIEW_ACTIVE";
 
 export interface RecursionValidationInput {
   targetProvider: ProviderIdentifier;
@@ -13,7 +12,6 @@ export interface RecursionValidationInput {
 export type RecursionChildEnvironment = Record<string, string> & {
   [REVIEW_CHAIN_ENVIRONMENT_VARIABLE]: string;
   [REVIEW_DEPTH_ENVIRONMENT_VARIABLE]: string;
-  [LEGACY_ACTIVE_ENVIRONMENT_VARIABLE]: string;
 };
 
 /**
@@ -40,16 +38,6 @@ export function validateAndBuildChildRecursionEnvironment(
   );
   const currentDepth = Number.isFinite(parsedDepth) && parsedDepth >= 0 ? parsedDepth : 0;
 
-  // Обратная совместимость со старыми скриптами, выставлявшими только CROSS_REVIEW_ACTIVE=1
-  if (
-    currentEnvironment[LEGACY_ACTIVE_ENVIRONMENT_VARIABLE] === "1" &&
-    visitedProviders.length === 0
-  ) {
-    throw new Error(
-      "Recursion blocked: CROSS_REVIEW_ACTIVE=1 detected without chain context. Nested cross-review calls are prohibited.",
-    );
-  }
-
   if (visitedProviders.includes(input.targetProvider)) {
     throw new Error(
       `Recursion cycle blocked: provider '${input.targetProvider}' is already present in active review chain [${visitedProviders.join(" -> ")}].`,
@@ -68,6 +56,5 @@ export function validateAndBuildChildRecursionEnvironment(
   return {
     [REVIEW_CHAIN_ENVIRONMENT_VARIABLE]: nextChain,
     [REVIEW_DEPTH_ENVIRONMENT_VARIABLE]: nextDepth,
-    [LEGACY_ACTIVE_ENVIRONMENT_VARIABLE]: "1",
   };
 }

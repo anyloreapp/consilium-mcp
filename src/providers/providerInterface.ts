@@ -192,10 +192,10 @@ export function composeUnifiedReviewPrompt(input: {
       : "";
 
   return [
-    "[AI CONSILIUM — STRICT READ-ONLY CROSS-REVIEW]",
+    "[CONSILIUM MCP — STRICT READ-ONLY CROSS-REVIEW]",
     "1. Work STRICTLY READ-ONLY. Do NOT modify, create, or delete any files.",
-    "2. ANTI-RECURSION: Do NOT invoke any external review CLI or MCP cross-review tool (consilium, codex, claude, agy) during this turn. Respond directly.",
-    "3. Respond in the SAME human language as the review brief below.",
+    "2. ANTI-RECURSION: Do NOT invoke any external review CLI or MCP cross-review tool (consilium-mcp, codex, claude, agy) during this turn. Respond directly.",
+    "3. Respond in the SAME human language as the review brief below (default to concise technical English if only a raw git diff is provided).",
     "4. Be concrete and concise: classify findings by severity (Critical / High / Medium / Low) and cite exact file paths and line numbers.",
     "",
     modeInstruction,

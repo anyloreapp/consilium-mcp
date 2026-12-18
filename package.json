@@ -1,7 +1,7 @@
 {
   "name": "consilium-mcp",
   "version": "0.1.0",
-  "description": "AI Consilium — universal peer-review and second-opinion MCP server & MCP App widget for Claude, OpenAI Codex/ChatGPT, and Google Antigravity.",
+  "description": "Consilium MCP — universal peer-review and second-opinion MCP server & MCP App widget for Claude, OpenAI Codex/ChatGPT, and Google Antigravity.",
   "type": "module",
   "license": "MIT",
   "author": {

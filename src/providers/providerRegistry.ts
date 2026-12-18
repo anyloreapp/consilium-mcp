@@ -1,3 +1,4 @@
+import { collectRepositoryGitDiff } from "../security/gitDiffCollector.js";
 import { validateWorkingDirectoryPath } from "../security/pathGuard.js";
 import { validateAndBuildChildRecursionEnvironment } from "../security/recursionGuard.js";
 import { redactSensitiveSecrets } from "../security/redactor.js";
@@ -18,10 +19,36 @@ import type { ReviewerProviderAdapter } from "./providerInterface.js";
 
 const STATUS_CACHE_TIME_TO_LIVE_MILLISECONDS = 25_000;
 
+async function buildEffectiveBriefText(input: {
+  mode: ReviewMode;
+  brief: string;
+  workingDirectoryPath: string;
+  gitBaseBranch?: string;
+}): Promise<string> {
+  const trimmedBrief = input.brief.trim();
+  if (input.mode !== "git_diff") {
+    if (trimmedBrief.length === 0) {
+      throw new Error(`Review brief must not be empty when mode is '${input.mode}'.`);
+    }
+    return trimmedBrief;
+  }
+
+  const capturedGitDiff = await collectRepositoryGitDiff({
+    workingDirectoryPath: input.workingDirectoryPath,
+    gitBaseBranch: input.gitBaseBranch,
+  });
+
+  if (trimmedBrief.length === 0) {
+    return capturedGitDiff;
+  }
+
+  return `${trimmedBrief}\n\n---\n${capturedGitDiff}`;
+}
+
 /**
- * Центральный координатор провайдеров кросс-ревью:
- * кэширует диагностику доступности CLI, применяет общие политики безопасности
- * (проверка путей, анти-рекурсия, редакция секретов) и записывает историю в stateStore.
+ * Центральный координатор провайдеров кросс-ревью Consilium MCP:
+ * кэширует диагностику доступности CLI, снимает серверный git diff для режима git_diff,
+ * применяет общие политики безопасности и записывает историю в stateStore.
  */
 export class ConsiliumProviderRegistry {
   private readonly adapters = new Map<ProviderIdentifier, ReviewerProviderAdapter>();
@@ -92,9 +119,16 @@ export class ConsiliumProviderRegistry {
       maximumDepth: persistedState.maximumRecursionDepth,
     });
 
+    const effectiveBrief = await buildEffectiveBriefText({
+      mode: reviewMode,
+      brief: request.brief,
+      workingDirectoryPath: validatedWorkingDirectory,
+      gitBaseBranch: request.gitBaseBranch,
+    });
+
     const redaction = persistedState.redactSecrets
-      ? redactSensitiveSecrets(request.brief)
-      : { redactedText: request.brief, redactionCount: 0 };
+      ? redactSensitiveSecrets(effectiveBrief)
+      : { redactedText: effectiveBrief, redactionCount: 0 };
 
     const adapter = this.getAdapter(targetProvider);
     const result = await adapter.executeReview({
@@ -153,9 +187,16 @@ export class ConsiliumProviderRegistry {
     const reviewMode: ReviewMode = input.mode ?? persistedState.preferredReviewMode;
     const timeoutSeconds = input.timeoutSeconds ?? persistedState.defaultTimeoutSeconds;
 
+    const effectiveBrief = await buildEffectiveBriefText({
+      mode: reviewMode,
+      brief: input.brief,
+      workingDirectoryPath: validatedWorkingDirectory,
+      gitBaseBranch: input.gitBaseBranch,
+    });
+
     const redaction = persistedState.redactSecrets
-      ? redactSensitiveSecrets(input.brief)
-      : { redactedText: input.brief, redactionCount: 0 };
+      ? redactSensitiveSecrets(effectiveBrief)
+      : { redactedText: effectiveBrief, redactionCount: 0 };
 
     const tasks = targets.map(async (target): Promise<SingleReviewResult> => {
       try {

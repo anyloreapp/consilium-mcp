@@ -6,7 +6,7 @@ import { startLocalWebControlPanel } from "./server/webFallback.js";
 function printCliUsage(): void {
   process.stdout.write(
     [
-      "AI Consilium (consilium-mcp) — Universal Cross-Model Peer Review MCP & MCP App",
+      "Consilium MCP (consilium-mcp) — Universal Cross-Model Peer Review MCP & MCP App",
       "",
       "Usage:",
       "  consilium-mcp serve          Start the MCP stdio server (default when no command is given)",
@@ -47,8 +47,8 @@ async function main(): Promise<void> {
 
   if (subcommand === "init") {
     const reports = runConsiliumInstaller({ removeLegacySkills: true });
-    process.stdout.write("AI Consilium — Client Integration Summary\n");
-    process.stdout.write("=========================================\n");
+    process.stdout.write("Consilium MCP — Client Integration Summary\n");
+    process.stdout.write("==========================================\n");
     for (const report of reports) {
       process.stdout.write(
         `[${report.action.toUpperCase()}] ${report.clientName}\n  Path: ${report.targetLocation}\n  Note: ${report.details}\n\n`,
@@ -59,12 +59,12 @@ async function main(): Promise<void> {
 
   if (subcommand === "uninstall") {
     const reports = runConsiliumUninstaller();
-    process.stdout.write("AI Consilium — Uninstall Summary\n");
+    process.stdout.write("Consilium MCP — Uninstall Summary\n");
     for (const report of reports) {
       process.stdout.write(`[${report.action.toUpperCase()}] ${report.clientName} (${report.targetLocation})\n`);
     }
     if (reports.length === 0) {
-      process.stdout.write("No active AI Consilium registrations found.\n");
+      process.stdout.write("No active Consilium MCP registrations found.\n");
     }
     return;
   }
@@ -78,7 +78,7 @@ async function main(): Promise<void> {
     const { url } = await startLocalWebControlPanel(
       Number.isFinite(portValue) ? portValue : 4747,
     );
-    process.stdout.write(`AI Consilium Control Panel listening on ${url}\n`);
+    process.stdout.write(`Consilium MCP Control Panel listening on ${url}\n`);
     process.stdout.write("Press Ctrl+C to stop.\n");
     return;
   }

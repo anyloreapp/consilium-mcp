@@ -394,12 +394,12 @@ function renderAll(payload?: DashboardPayload): void {
 }
 
 function buildCurrentSummaryLabel(): string {
-  if (!currentState) return "AI Consilium";
+  if (!currentState) return "Consilium MCP";
   if (currentState.selectionMode === "council") {
     const items = currentState.councilReviewers.map(
       (item) => `${item.provider}:${item.model || "default"}`,
     );
-    return `Consilium Council (${items.join(" + ")})`;
+    return `Consilium MCP Council (${items.join(" + ")})`;
   }
   const providerReport = findProviderReport(currentState.activeReviewer.provider);
   const modelLabel =
@@ -536,8 +536,8 @@ function bindUserControls(): void {
     const pillLabel = buildCurrentSummaryLabel();
     const instruction =
       currentState.selectionMode === "council"
-        ? `[AI Consilium Active Target] After completing your analysis, run MCP tool 'run_council_review' (mode='${currentState.preferredReviewMode}') and verify the council's findings against the codebase.`
-        : `[AI Consilium Active Target] Target reviewer: provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}'. Invoke MCP tool 'run_cross_review' with these parameters and critically verify every finding.`;
+        ? `[Consilium MCP Active Target] After completing your analysis, run MCP tool 'run_council_review' (mode='${currentState.preferredReviewMode}') and verify the council's findings against the codebase.`
+        : `[Consilium MCP Active Target] Target reviewer: provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}'. Invoke MCP tool 'run_cross_review' with these parameters and critically verify every finding.`;
 
     await mcpApplication.updateModelContext({
       content: [
@@ -567,8 +567,8 @@ function bindUserControls(): void {
     const summary = buildCurrentSummaryLabel();
     const promptMessage =
       currentState.selectionMode === "council"
-        ? `Run a parallel cross-review using AI Consilium ('run_council_review', mode='${currentState.preferredReviewMode}') on our current work, then verify and synthesize the findings.`
-        : `Run an AI Consilium cross-review ('run_cross_review') with provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}' on our current work, and verify every remark against the codebase. (${summary})`;
+        ? `Run a parallel cross-review using Consilium MCP ('run_council_review', mode='${currentState.preferredReviewMode}') on our current work, then verify and synthesize the findings.`
+        : `Run a Consilium MCP cross-review ('run_cross_review') with provider='${currentState.activeReviewer.provider}', model='${currentState.activeReviewer.model || "default"}', effort='${currentState.activeReviewer.effort || "default"}', mode='${currentState.preferredReviewMode}' on our current work, and verify every remark against the codebase. (${summary})`;
 
     await mcpApplication.sendMessage({
       role: "user",
@@ -582,7 +582,7 @@ async function bootstrapApplication(): Promise<void> {
   const hostBadge = getElement<HTMLSpanElement>("host-badge");
 
   if (isEmbeddedInMcpHost) {
-    const app = new App({ name: "AI Consilium", version: "0.1.0" }, {});
+    const app = new App({ name: "Consilium MCP", version: "0.1.0" }, {});
     mcpApplication = app;
 
     // Регистрируем обработчики ДО connect(), чтобы не пропустить стартовый ontoolresult от хоста

@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  collectRepositoryGitDiff,
+  validateSafeGitReference,
+} from "../src/security/gitDiffCollector.js";
+import {
   translateWindowsPathToWslPath,
   validateWorkingDirectoryPath,
 } from "../src/security/pathGuard.js";
@@ -37,7 +41,7 @@ describe("recursionGuard", () => {
     ).toThrow(/depth limit/i);
   });
 
-  it("blocks cyclic ping-pong calls and legacy CROSS_REVIEW_ACTIVE", () => {
+  it("blocks cyclic ping-pong calls", () => {
     expect(() =>
       validateAndBuildChildRecursionEnvironment({
         targetProvider: "codex",
@@ -48,13 +52,60 @@ describe("recursionGuard", () => {
         maximumDepth: 3,
       }),
     ).toThrow(/cycle blocked/i);
+  });
+});
 
-    expect(() =>
-      validateAndBuildChildRecursionEnvironment({
-        targetProvider: "claude",
-        currentEnvironment: { CROSS_REVIEW_ACTIVE: "1" },
-      }),
-    ).toThrow(/CROSS_REVIEW_ACTIVE=1/i);
+describe("gitDiffCollector", () => {
+  it("rejects option-injection git references and collects real git diffs", async () => {
+    expect(() => validateSafeGitReference("--upload-pack=evil")).toThrow(/Invalid gitBaseBranch/i);
+    expect(() => validateSafeGitReference("main..HEAD")).toThrow(/Invalid gitBaseBranch/i);
+    expect(validateSafeGitReference("origin/main")).toBe("origin/main");
+
+    const temporaryRepository = fs.mkdtempSync(path.join(os.tmpdir(), "consilium_git_test_"));
+    try {
+      await runIsolatedProcess({
+        executablePath: "git",
+        argumentsList: ["init", "-q"],
+        workingDirectoryPath: temporaryRepository,
+        timeoutSeconds: 10,
+      });
+      await runIsolatedProcess({
+        executablePath: "git",
+        argumentsList: ["config", "user.email", "test@example.com"],
+        workingDirectoryPath: temporaryRepository,
+        timeoutSeconds: 10,
+      });
+      await runIsolatedProcess({
+        executablePath: "git",
+        argumentsList: ["config", "user.name", "Test"],
+        workingDirectoryPath: temporaryRepository,
+        timeoutSeconds: 10,
+      });
+      const sampleFile = path.join(temporaryRepository, "example.ts");
+      fs.writeFileSync(sampleFile, "export const value = 1;\n", "utf8");
+      await runIsolatedProcess({
+        executablePath: "git",
+        argumentsList: ["add", "example.ts"],
+        workingDirectoryPath: temporaryRepository,
+        timeoutSeconds: 10,
+      });
+      await runIsolatedProcess({
+        executablePath: "git",
+        argumentsList: ["commit", "-q", "-m", "initial"],
+        workingDirectoryPath: temporaryRepository,
+        timeoutSeconds: 10,
+      });
+      fs.writeFileSync(sampleFile, "export const value = 2;\n", "utf8");
+
+      const collected = await collectRepositoryGitDiff({
+        workingDirectoryPath: temporaryRepository,
+      });
+      expect(collected).toContain("GIT STATUS");
+      expect(collected).toContain("example.ts");
+      expect(collected).toContain("+export const value = 2;");
+    } finally {
+      fs.rmSync(temporaryRepository, { recursive: true, force: true });
+    }
   });
 });
 

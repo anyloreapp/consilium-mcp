@@ -1,11 +1,10 @@
 import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { ConsiliumProviderRegistry } from "../providers/providerRegistry.js";
+import { resolveConsiliumRuntimePaths } from "../runtimePaths.js";
 import type {
   CouncilReviewResult,
   ProviderIdentifier,
@@ -24,33 +23,20 @@ const reviewModeSchema = z.enum([
   "git_diff",
 ]);
 
-function resolveBundledUiHtmlFilePath(): string {
-  const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(currentDirectory, "ui", "index.html"),
-    path.resolve(currentDirectory, "..", "dist", "ui", "index.html"),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return candidates[0] ?? path.resolve(currentDirectory, "ui", "index.html");
-}
-
 export function loadBundledUiHtmlContent(): string {
-  const htmlFilePath = resolveBundledUiHtmlFilePath();
-  if (!fs.existsSync(htmlFilePath)) {
-    return "<!doctype html><html><body><p>AI Consilium UI bundle not built yet. Run <code>pnpm run build</code>.</p></body></html>";
+  const { bundledUiHtmlFilePath } = resolveConsiliumRuntimePaths(import.meta.url);
+  try {
+    return fs.readFileSync(bundledUiHtmlFilePath, "utf8");
+  } catch {
+    return "<!doctype html><html><body><p>Consilium MCP UI bundle not built yet. Run <code>pnpm run build</code>.</p></body></html>";
   }
-  return fs.readFileSync(htmlFilePath, "utf8");
 }
 
 function formatSingleReviewMarkdown(result: SingleReviewResult): string {
   const statusHeading = result.succeeded ? "COMPLETED" : "FAILED";
   const durationSeconds = (result.durationMilliseconds / 1000).toFixed(1);
   const lines: string[] = [
-    `### AI Consilium Review — ${result.provider.toUpperCase()} (${statusHeading})`,
+    `### Consilium MCP Review — ${result.provider.toUpperCase()} (${statusHeading})`,
     `- **Model:** \`${result.resolvedModel}\` (requested: \`${result.requestedModel || "default"}\`)`,
     `- **Effort:** \`${result.effort || "default"}\` | **Mode:** \`${result.mode}\` | **Duration:** ${durationSeconds}s`,
   ];
@@ -74,7 +60,7 @@ function formatSingleReviewMarkdown(result: SingleReviewResult): string {
 function formatCouncilReviewMarkdown(council: CouncilReviewResult): string {
   const totalSeconds = (council.totalDurationMilliseconds / 1000).toFixed(1);
   const sections: string[] = [
-    `## AI Consilium Parallel Council (${council.results.length} Reviewers, ${totalSeconds}s total)`,
+    `## Consilium MCP Parallel Council (${council.results.length} Reviewers, ${totalSeconds}s total)`,
     "",
   ];
   for (const singleResult of council.results) {
@@ -89,7 +75,7 @@ function formatProviderOverviewText(
   activeSummary: string,
 ): string {
   const lines = [
-    "AI Consilium Cross-Review Panel",
+    "Consilium MCP Cross-Review Panel",
     `Active configuration: ${activeSummary}`,
     "",
     "Detected providers:",
@@ -119,7 +105,7 @@ export function createConsiliumMcpServer(
     "consilium-panel",
     CONSILIUM_PANEL_RESOURCE_URI,
     {
-      title: "AI Consilium Peer-Review Panel",
+      title: "Consilium MCP Peer-Review Panel",
       description:
         "Interactive cross-model peer-review selector and report viewer for Claude, Codex/ChatGPT, and Antigravity.",
       mimeType: RESOURCE_MIME_TYPE,
@@ -147,9 +133,9 @@ export function createConsiliumMcpServer(
   server.registerTool(
     "open_review_panel",
     {
-      title: "AI Consilium Panel",
+      title: "Consilium MCP Panel",
       description:
-        "Open the interactive AI Consilium panel to choose which provider (Codex/ChatGPT, Claude, Antigravity), model, and reasoning effort to address cross-reviews to.",
+        "Open the interactive Consilium MCP panel to choose which provider (Codex/ChatGPT, Claude, Antigravity), model, and reasoning effort to address cross-reviews to.",
       inputSchema: {
         refresh: z
           .boolean()
@@ -163,8 +149,8 @@ export function createConsiliumMcpServer(
         },
         "com.google.antigravity/ui": {
           entrypoints: [
-            { type: "aux_pane", title: "AI Consilium" },
-            { type: "global", title: "AI Consilium" },
+            { type: "aux_pane", title: "Consilium MCP" },
+            { type: "global", title: "Consilium MCP" },
           ],
         },
       },
@@ -199,12 +185,13 @@ export function createConsiliumMcpServer(
     {
       title: "Run Cross-Review",
       description:
-        "Send conclusions, an architecture plan, or code changes to another AI coding agent (Codex/ChatGPT, Claude, or Antigravity) in strictly enforced read-only mode for independent verification. If provider/model/effort are omitted, uses the user's active selection from the AI Consilium panel.",
+        "Send conclusions, an architecture plan, or code changes to another AI coding agent (Codex/ChatGPT, Claude, or Antigravity) in strictly enforced read-only mode for independent verification. If provider/model/effort are omitted, uses the user's active selection from the Consilium MCP panel.",
       inputSchema: {
         brief: z
           .string()
+          .default("")
           .describe(
-            "Structured review brief: user goal, your findings/plan/diff, and concrete questions to verify. For pure git diff review in Codex without custom prompt, pass an empty string with mode='git_diff'.",
+            "Structured review brief: user goal, your findings/plan/diff, and concrete questions to verify. When mode='git_diff', the server automatically captures and attaches git status + git diff (brief may be empty or hold extra focus instructions).",
           ),
         workingDirectoryPath: z
           .string()
@@ -291,7 +278,10 @@ export function createConsiliumMcpServer(
       description:
         "Fan out a review brief in parallel to multiple AI reviewers (for example, Codex GPT-6.3-Astra + Claude Opus simultaneously) in read-only mode and return all independent verdicts.",
       inputSchema: {
-        brief: z.string().min(1).describe("Structured review brief or problem description."),
+        brief: z
+          .string()
+          .default("")
+          .describe("Structured review brief or problem description (optional when mode='git_diff')."),
         workingDirectoryPath: z
           .string()
           .describe("Absolute path to the specific project directory."),
@@ -307,6 +297,7 @@ export function createConsiliumMcpServer(
           .describe("List of reviewers to query in parallel. Omit to use saved Council selection."),
         mode: reviewModeSchema.optional(),
         filePaths: z.array(z.string()).optional(),
+        gitBaseBranch: z.string().optional(),
         timeoutSeconds: z.number().int().min(15).max(1200).optional(),
       },
       _meta: {
@@ -323,6 +314,7 @@ export function createConsiliumMcpServer(
           mode: argumentsObject.mode as ReviewMode | undefined,
           brief: argumentsObject.brief,
           filePaths: argumentsObject.filePaths,
+          gitBaseBranch: argumentsObject.gitBaseBranch,
           workingDirectoryPath: argumentsObject.workingDirectoryPath,
           timeoutSeconds: argumentsObject.timeoutSeconds,
         },
@@ -382,7 +374,7 @@ export function createConsiliumMcpServer(
     {
       title: "Set Default Reviewer Model",
       description:
-        "Save the default target provider, model, reasoning effort, or review mode used across AI Consilium.",
+        "Save the default target provider, model, reasoning effort, or review mode used across Consilium MCP.",
       inputSchema: {
         provider: providerIdentifierSchema,
         model: z.string().default(""),

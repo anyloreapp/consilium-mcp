@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolveConsiliumRuntimePaths } from "../runtimePaths.js";
 import { resolveConsiliumHomeDirectory } from "../server/stateStore.js";
 
 export interface ClientInstallationReport {
@@ -20,7 +20,7 @@ description: >-
   Claude, or Antigravity (or have another model analyze first and verify locally).
 ---
 
-# AI Consilium — Universal Cross-Model Peer Review
+# Consilium MCP — Universal Cross-Model Peer Review
 
 Use the connected **Consilium MCP** tools instead of ad-hoc shell scripts:
 
@@ -45,45 +45,20 @@ const ANTIGRAVITY_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 </svg>
 `;
 
-function resolveRuntimeEntryFiles(): {
-  sourceEntryJsPath: string;
-  sourceUiHtmlPath: string;
-} {
-  const currentDirectory = path.dirname(fileURLToPath(import.meta.url));
-  const candidateEntries = [
-    path.resolve(currentDirectory, "index.js"),
-    path.resolve(currentDirectory, "..", "dist", "index.js"),
-  ];
-  const sourceEntryJsPath =
-    candidateEntries.find((item) => fs.existsSync(item)) ?? candidateEntries[0]!;
-
-  const candidateUi = [
-    path.resolve(path.dirname(sourceEntryJsPath), "ui", "index.html"),
-    path.resolve(currentDirectory, "..", "dist", "ui", "index.html"),
-  ];
-  const sourceUiHtmlPath =
-    candidateUi.find((item) => fs.existsSync(item)) ?? candidateUi[0]!;
-
-  return { sourceEntryJsPath, sourceUiHtmlPath };
-}
-
-/**
- * Если исходный бандл лежит на сетевом/WSL UNC-пути (\\wsl.localhost\...),
- * копирует автономный runtime в локальный ~/.consilium/runtime/, чтобы клиенты Windows
- * мгновенно стартовали MCP-сервер даже до пробуждения WSL.
- */
 function materializeStableRuntimeEntry(): {
   nodeCommandPath: string;
   entryScriptPath: string;
 } {
-  const { sourceEntryJsPath, sourceUiHtmlPath } = resolveRuntimeEntryFiles();
+  const { entryScriptFilePath, bundledUiHtmlFilePath } = resolveConsiliumRuntimePaths(
+    import.meta.url,
+  );
   const isUncPath =
-    sourceEntryJsPath.startsWith("\\\\") || sourceEntryJsPath.startsWith("//");
+    entryScriptFilePath.startsWith("\\\\") || entryScriptFilePath.startsWith("//");
 
   if (!isUncPath) {
     return {
       nodeCommandPath: process.execPath,
-      entryScriptPath: sourceEntryJsPath,
+      entryScriptPath: entryScriptFilePath,
     };
   }
 
@@ -94,9 +69,10 @@ function materializeStableRuntimeEntry(): {
   const targetEntryPath = path.join(runtimeDirectory, "index.js");
   const targetUiPath = path.join(runtimeUiDirectory, "index.html");
 
-  fs.copyFileSync(sourceEntryJsPath, targetEntryPath);
-  if (fs.existsSync(sourceUiHtmlPath)) {
-    fs.copyFileSync(sourceUiHtmlPath, targetUiPath);
+  fs.copyFileSync(entryScriptFilePath, targetEntryPath);
+  const uiContent = readTextFileIfPresent(bundledUiHtmlFilePath);
+  if (uiContent !== null) {
+    writeTextFileAtomically(targetUiPath, uiContent);
   }
 
   return {
@@ -212,13 +188,13 @@ function installIntoAntigravity(
 
   const pluginManifest = {
     name: "consilium",
-    displayName: "AI Consilium",
+    displayName: "Consilium MCP",
     version: "0.1.0",
     description:
       "Universal read-only peer review & parallel council MCP App across Codex/ChatGPT, Claude, and Antigravity.",
     logo: "assets/logo.svg",
     suggestedPrompts: [
-      "Open the AI Consilium panel to choose a cross-review model",
+      "Open the Consilium MCP panel to choose a cross-review model",
       "Cross-review my conclusions with GPT-6.3-Astra",
       "Run a parallel council review across Codex and Claude",
     ],
@@ -226,7 +202,7 @@ function installIntoAntigravity(
 
   const mcpConfiguration = {
     mcpServers: {
-      hub: {
+      consilium: {
         command: nodeCommandPath,
         args: [entryScriptPath, "serve"],
       },
@@ -257,7 +233,7 @@ function installIntoAntigravity(
     clientName: "Google Antigravity",
     action: existed ? "updated" : "installed",
     targetLocation: pluginRoot,
-    details: "Installed plugin bundle (MCP server 'consilium_hub' + MCP App side-pane + skill).",
+    details: "Installed plugin bundle (MCP server 'consilium_consilium' + MCP App side-pane + skill).",
   };
 }
 

@@ -11,8 +11,8 @@ export async function runConsiliumDoctor(): Promise<number> {
   const state = stateStore.loadState();
   const reports = await registry.listProviderStatuses(true);
 
-  process.stdout.write("AI Consilium — Environment & Provider Diagnostics\n");
-  process.stdout.write("=================================================\n");
+  process.stdout.write("Consilium MCP — Environment & Provider Diagnostics\n");
+  process.stdout.write("==================================================\n");
   process.stdout.write(`Platform:   ${process.platform} (${process.arch}), Node ${process.version}\n`);
   process.stdout.write(`State file: ${stateStore.getStateFilePath()}\n`);
   process.stdout.write(
