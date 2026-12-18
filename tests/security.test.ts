@@ -1,0 +1,160 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  translateWindowsPathToWslPath,
+  validateWorkingDirectoryPath,
+} from "../src/security/pathGuard.js";
+import { runIsolatedProcess } from "../src/security/processRunner.js";
+import { validateAndBuildChildRecursionEnvironment } from "../src/security/recursionGuard.js";
+import { redactSensitiveSecrets } from "../src/security/redactor.js";
+
+describe("recursionGuard", () => {
+  it("allows multi-hop chain across distinct providers up to maximumDepth", () => {
+    const firstHop = validateAndBuildChildRecursionEnvironment({
+      targetProvider: "codex",
+      currentEnvironment: {},
+      maximumDepth: 2,
+    });
+    expect(firstHop.CONSILIUM_REVIEW_CHAIN).toBe("codex");
+    expect(firstHop.CONSILIUM_REVIEW_DEPTH).toBe("1");
+
+    const secondHop = validateAndBuildChildRecursionEnvironment({
+      targetProvider: "claude",
+      currentEnvironment: firstHop,
+      maximumDepth: 2,
+    });
+    expect(secondHop.CONSILIUM_REVIEW_CHAIN).toBe("codex,claude");
+    expect(secondHop.CONSILIUM_REVIEW_DEPTH).toBe("2");
+
+    expect(() =>
+      validateAndBuildChildRecursionEnvironment({
+        targetProvider: "antigravity",
+        currentEnvironment: secondHop,
+        maximumDepth: 2,
+      }),
+    ).toThrow(/depth limit/i);
+  });
+
+  it("blocks cyclic ping-pong calls and legacy CROSS_REVIEW_ACTIVE", () => {
+    expect(() =>
+      validateAndBuildChildRecursionEnvironment({
+        targetProvider: "codex",
+        currentEnvironment: {
+          CONSILIUM_REVIEW_CHAIN: "codex,claude",
+          CONSILIUM_REVIEW_DEPTH: "1",
+        },
+        maximumDepth: 3,
+      }),
+    ).toThrow(/cycle blocked/i);
+
+    expect(() =>
+      validateAndBuildChildRecursionEnvironment({
+        targetProvider: "claude",
+        currentEnvironment: { CROSS_REVIEW_ACTIVE: "1" },
+      }),
+    ).toThrow(/CROSS_REVIEW_ACTIVE=1/i);
+  });
+});
+
+describe("pathGuard", () => {
+  it("accepts a real project directory and rejects bare user home or root", () => {
+    const projectDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "consilium_path_test_"));
+    try {
+      const validated = validateWorkingDirectoryPath(projectDirectory);
+      expect(validated).toBe(path.resolve(projectDirectory));
+    } finally {
+      fs.rmSync(projectDirectory, { recursive: true, force: true });
+    }
+
+    expect(() => validateWorkingDirectoryPath(os.homedir())).toThrow(/home directory/i);
+    if (process.platform !== "win32") {
+      expect(() => validateWorkingDirectoryPath("/")).toThrow(/root/i);
+    }
+  });
+
+  it("translates Windows drive paths and WSL UNC paths accurately", () => {
+    expect(translateWindowsPathToWslPath("D:\\Projects\\ExampleService")).toBe(
+      "/mnt/d/Projects/ExampleService",
+    );
+    expect(
+      translateWindowsPathToWslPath(
+        "\\\\wsl.localhost\\Ubuntu-24.04\\home\\developer\\anylore.app\\consilium-mcp",
+        "Ubuntu-24.04",
+      ),
+    ).toBe("/home/developer/anylore.app/consilium-mcp");
+
+    expect(() =>
+      translateWindowsPathToWslPath(
+        "\\\\wsl.localhost\\Debian\\home\\user\\repo",
+        "Ubuntu-24.04",
+      ),
+    ).toThrow(/Debian/);
+  });
+});
+
+describe("redactor", () => {
+  it("masks API keys, GitHub tokens, JWTs, PEM blocks, and .env secrets", () => {
+    const rawBrief = [
+      "OPENAI_KEY = sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+      "GOOGLE = AIzaSyA12345678901234567890123456789012",
+      "GH = ghp_1234567890abcdefghijklmnopqrstuv",
+      "DATABASE_PASSWORD=super_secret_password_99",
+      "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNA",
+      "-----BEGIN PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=\n-----END PRIVATE KEY-----",
+      "Normal code: const identifier = 42;",
+    ].join("\n");
+
+    const { redactedText, redactionCount } = redactSensitiveSecrets(rawBrief);
+    expect(redactionCount).toBeGreaterThanOrEqual(6);
+    expect(redactedText).not.toContain("ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+    expect(redactedText).not.toContain("super_secret_password_99");
+    expect(redactedText).not.toContain("MIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=");
+    expect(redactedText).toContain("const identifier = 42;");
+  });
+});
+
+describe("processRunner", () => {
+  it("streams UTF-8 Cyrillic stdin and stdout without deadlock", async () => {
+    const result = await runIsolatedProcess({
+      executablePath: process.execPath,
+      argumentsList: [
+        "-e",
+        "let d=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', c => d+=c); process.stdin.on('end', () => process.stdout.write('ECHO:' + d));",
+      ],
+      workingDirectoryPath: os.tmpdir(),
+      standardInputText: "Проверка кириллицы ⚖",
+      timeoutSeconds: 10,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(result.standardOutput).toBe("ECHO:Проверка кириллицы ⚖");
+  });
+
+  it("handles early child exit with large stdin without unhandled EPIPE", async () => {
+    const largePayload = "x".repeat(512 * 1024);
+    const result = await runIsolatedProcess({
+      executablePath: process.execPath,
+      argumentsList: ["-e", "process.stderr.write('EARLY_ERROR'); process.exit(2);"],
+      workingDirectoryPath: os.tmpdir(),
+      standardInputText: largePayload,
+      timeoutSeconds: 10,
+    });
+
+    expect(result.exitCode).toBe(2);
+    expect(result.standardError).toContain("EARLY_ERROR");
+  });
+
+  it("terminates hanging process tree on timeout", async () => {
+    const result = await runIsolatedProcess({
+      executablePath: process.execPath,
+      argumentsList: ["-e", "setInterval(() => {}, 1000);"],
+      workingDirectoryPath: os.tmpdir(),
+      timeoutSeconds: 1,
+    });
+
+    expect(result.timedOut).toBe(true);
+  });
+});

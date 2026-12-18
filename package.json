@@ -1,0 +1,62 @@
+{
+  "name": "consilium-mcp",
+  "version": "0.1.0",
+  "description": "AI Consilium — universal peer-review and second-opinion MCP server & MCP App widget for Claude, OpenAI Codex/ChatGPT, and Google Antigravity.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "anylore.app",
+    "url": "https://anylore.app"
+  },
+  "homepage": "https://github.com/anyloreapp/consilium-mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anyloreapp/consilium-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "model-context-protocol",
+    "code-review",
+    "peer-review",
+    "claude",
+    "codex",
+    "chatgpt",
+    "antigravity",
+    "gemini",
+    "ai-agents"
+  ],
+  "bin": {
+    "consilium-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "integrations",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "vite build",
+    "build:server": "tsup",
+    "build": "pnpm run build:ui && pnpm run build:server",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "doctor": "node ./dist/index.js doctor"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsup": "^9.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  }
+}

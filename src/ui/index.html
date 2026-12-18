@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Consilium — Cross-Review Control Panel</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="consilium-root" class="consilium-shell">
+      <header class="header-bar">
+        <div class="brand-group">
+          <div class="brand-icon" aria-hidden="true">⚖</div>
+          <div>
+            <div class="brand-title-row">
+              <h1 class="brand-title">AI Consilium</h1>
+              <span id="host-badge" class="pill-badge subtle">Connecting…</span>
+            </div>
+            <p class="brand-subtitle">
+              Universal read-only peer review across Codex/ChatGPT, Claude &amp; Antigravity
+            </p>
+          </div>
+        </div>
+        <button id="refresh-button" type="button" class="ghost-button" title="Re-scan installed CLIs">
+          ↻ Refresh
+        </button>
+      </header>
+
+      <section id="result-banner" class="result-card hidden" aria-live="polite"></section>
+
+      <section class="control-card">
+        <div class="segmented-row">
+          <div class="segmented-control" role="tablist" aria-label="Selection mode">
+            <button id="tab-single" type="button" class="segment-button active" data-mode="single">
+              Single Reviewer
+            </button>
+            <button id="tab-council" type="button" class="segment-button" data-mode="council">
+              Council (2+ Parallel)
+            </button>
+          </div>
+          <span id="save-indicator" class="save-status">Synced</span>
+        </div>
+
+        <div id="single-selector-panel" class="form-grid">
+          <div class="field-block">
+            <label for="provider-select">Target Provider</label>
+            <select id="provider-select"></select>
+            <div id="provider-health-hint" class="field-hint"></div>
+          </div>
+
+          <div class="field-row-two">
+            <div class="field-block">
+              <label for="model-select">Model</label>
+              <select id="model-select"></select>
+            </div>
+            <div class="field-block">
+              <label for="effort-select">Reasoning Effort</label>
+              <select id="effort-select"></select>
+            </div>
+          </div>
+        </div>
+
+        <div id="council-selector-panel" class="council-list hidden"></div>
+
+        <div class="field-row-two top-gap">
+          <div class="field-block">
+            <label for="mode-select">Review Workflow</label>
+            <select id="mode-select">
+              <option value="verify_conclusions">Verify My Conclusions / Code</option>
+              <option value="independent_opinion">Ask Reviewer First, Verify Locally</option>
+              <option value="git_diff">Review Uncommitted Git Diff</option>
+            </select>
+          </div>
+          <div class="field-block checkbox-block">
+            <label class="checkbox-label">
+              <input id="redact-checkbox" type="checkbox" checked />
+              <span>Auto-redact API keys &amp; secrets</span>
+            </label>
+            <div class="field-hint">Read-only sandbox &amp; cycle guard always enforced</div>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button id="attach-pill-button" type="button" class="secondary-button hidden">
+            📌 Attach Pill to Next Message
+          </button>
+          <button id="clear-pill-button" type="button" class="ghost-button hidden">
+            Clear Pill
+          </button>
+          <button id="run-now-button" type="button" class="primary-button hidden">
+            ▶ Run Review in Chat
+          </button>
+        </div>
+      </section>
+
+      <section class="providers-overview">
+        <h2 class="section-heading">Installed Providers</h2>
+        <div id="providers-cards" class="providers-grid"></div>
+      </section>
+
+      <section id="history-section" class="providers-overview hidden">
+        <h2 class="section-heading">Recent Cross-Reviews</h2>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
