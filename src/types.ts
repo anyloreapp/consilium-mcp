@@ -3,6 +3,8 @@
 export type ProviderIdentifier = "codex" | "claude" | "antigravity";
 
 export type ProviderAvailabilityStatus =
+  | "unchecked"
+  | "regionalRestriction"
   | "ready"
   | "authentication_required"
   | "network_blocked"
@@ -60,6 +62,8 @@ export interface PersistedConsiliumState {
   activeReviewer: ReviewerSelection;
   councilReviewers: ReviewerSelection[];
   reviewerPreferences: ReviewerSelection[];
+  requiredVpnInterface: string;
+  providerRestrictions: Partial<Record<ProviderIdentifier, "authentication_required" | "regionalRestriction">>;
   preferredReviewMode: ReviewMode;
   redactSecrets: boolean;
   maximumRecursionDepth: number;

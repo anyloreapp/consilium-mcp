@@ -104,6 +104,11 @@ input { flex: none; margin: 0; width: 16px; height: 16px; accent-color: #749fff;
 .preferences { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: end; margin-top: 13px; }
 .redaction { min-height: 36px; }
 #approval { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 11px; }
+#network-settings { margin-top: 13px; }
+#network-settings summary { color: var(--ink); font-weight: 540; padding-block: 3px; }
+#network-summary { margin-left: 9px; font-weight: 400; color: var(--muted); }
+#network-selector { max-width: 380px; margin: 8px 0; }
+.unchecked { color: var(--muted); }
 .actions, .result-tabs { flex-wrap: wrap; }
 .actions:has(button:not([hidden])), .result-tabs { margin-top: 12px; }
 #run-now-button { background: #345ed4; color: white; margin-left: auto; }
@@ -193,7 +198,8 @@ pre { margin: 10px 0 0; white-space: pre-wrap; font: inherit; max-height: 400px;
   .history { padding: 10px 12px; }
 }
 @media (max-width: 390px) {
-  #refresh-button span { display: none; }
+  #refresh-button { font-size: 12px; padding-inline: 8px; }
+  #refresh-button svg { display: none; }
   .tabs { width: 100%; justify-content: space-evenly; }
   .tabs button { font-size: 12px; flex-grow: 1; justify-content: center; }
   .redaction { font-size: 12px; }

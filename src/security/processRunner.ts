@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { guardedProcessSignal } from "./networkGuard.js";
 
 function buildProcessEnvironment(provider?: IsolatedProcessOptions["provider"]): NodeJS.ProcessEnv {
   const permitted = new Set([
@@ -6,7 +7,7 @@ function buildProcessEnvironment(provider?: IsolatedProcessOptions["provider"]):
     "SYSTEMROOT", "WINDIR", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES",
     "PROGRAMDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "USERNAME", "WSL_DISTRO_NAME", "WSL_INTEROP",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    "CLAUDE_CONFIG_DIR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
   ]);
   // Авторизационные данные одного провайдера не нужны Git и другим рецензентам.
   if (provider === "codex") {
@@ -86,6 +87,7 @@ function terminateProcessTree(processIdentifier: number | undefined): void {
 export async function runIsolatedProcess(
   options: IsolatedProcessOptions,
 ): Promise<IsolatedProcessResult> {
+  options = { ...options, abortSignal: guardedProcessSignal(options.executablePath, options.abortSignal) };
   options.abortSignal?.throwIfAborted();
   const startedAt = Date.now();
   const maximumOutputBytes = options.maximumOutputBytes ?? 8 * 1024 * 1024;

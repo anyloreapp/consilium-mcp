@@ -135,6 +135,9 @@ describe("ConsiliumProviderRegistry & StateStore", () => {
       const confirm = vi.fn(async () => true);
       const authorization = { allowedRoots: [directory], confirm, language: "en" as const };
       const request = { brief: "Local test", workingDirectoryPath: directory };
+      await registry.listProviderStatuses(true);
+      const secondProcess = new ConsiliumProviderRegistry(new ConsiliumStateStore(directory), [claude, antigravity]);
+      await expect(secondProcess.checkReviewerAccess("antigravity")).rejects.toThrow("Region restricted");
       await expect(registry.executeCouncilReview(request, authorization)).rejects.toThrow("Sign in required");
       await expect(registry.executeSingleReview({
         ...request, provider: "antigravity", mode: "verify_conclusions",
@@ -153,6 +156,7 @@ describe("ConsiliumProviderRegistry & StateStore", () => {
       login.availabilityStatus = "ready";
       await registry.listProviderStatuses(true);
       await registry.checkReviewerAccess("claude");
+      await secondProcess.checkReviewerAccess("claude");
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }

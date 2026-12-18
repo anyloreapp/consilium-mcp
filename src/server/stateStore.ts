@@ -2,6 +2,7 @@ import { lock } from "proper-lockfile";
 import { z } from "zod";
 import { councilSchema, selectionSchema, reviewerSchema, reviewModeSchema } from "../reviewSchemas.js";
 import { shareReviewerPreferences } from "../reviewerPreferences.js";
+import { canonicalProjectPath } from "../security/pathGuard.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,6 +25,8 @@ export function resolveConsiliumHomeDirectory(): string {
 export function createDefaultConsiliumState(): PersistedConsiliumState {
   return shareReviewerPreferences({
     selectionMode: "single",
+    requiredVpnInterface: "",
+    providerRestrictions: {},
     activeReviewer: {
       provider: "codex",
       model: "",
@@ -42,6 +45,8 @@ export function createDefaultConsiliumState(): PersistedConsiliumState {
 }
 
 const settingsSchema = selectionSchema.extend({
+  requiredVpnInterface: z.string().max(256),
+  providerRestrictions: z.partialRecord(reviewerSchema.shape.provider, z.enum(["authentication_required", "regionalRestriction"])),
   redactSecrets: z.boolean(),
   maximumRecursionDepth: z.number().int().min(1).max(3),
   defaultTimeoutSeconds: z.number().int().min(15).max(1200),
@@ -75,7 +80,7 @@ export class ConsiliumStateStore {
   }
 
   private historyPath(projectDirectory: string): string {
-    const project = crypto.createHash("sha256").update(projectDirectory).digest("hex");
+    const project = crypto.createHash("sha256").update(canonicalProjectPath(projectDirectory)).digest("hex");
     return path.join(this.directory, `history-${project}.json`);
   }
 

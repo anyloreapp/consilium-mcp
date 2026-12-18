@@ -14,6 +14,7 @@ import { ClaudeProviderAdapter } from "./claudeAdapter.js";
 import { CodexProviderAdapter } from "./codexAdapter.js";
 import { composeUnifiedReviewPrompt, type ReviewerProviderAdapter } from "./providerInterface.js";
 import { estimateTextTokens } from "./reviewUsage.js";
+import { guardNetworkOperation } from "../security/networkGuard.js";
 
 type CouncilRequest = Omit<ReviewExecutionRequest, "mode" | "provider" | "model" | "effort"> & {
   targets?: ReviewerSelection[];
@@ -35,21 +36,19 @@ function clean(text: string): string {
 
 export class ReviewerUnavailableError extends Error {}
 
-function assertSelectable(report: ProviderStatusReport, language: "en" | "ru" = "en"): void {
-  if (!isSelectionBlocked(report)) return;
-  const regional = providerStatusLabel(report) === "regionalRestriction";
+function throwUnavailable(
+  name: string, restriction: "regionalRestriction" | "authentication_required", language: "en" | "ru" = "en",
+): never {
+  const regional = restriction === "regionalRestriction";
   const reason = language === "ru"
     ? (regional ? "Регион недоступен" : "Нужен вход")
     : (regional ? "Region restricted" : "Sign in required");
-  throw new ReviewerUnavailableError(report.displayName + " · " + reason);
+  throw new ReviewerUnavailableError(name + " · " + reason);
 }
-
-const statusLifetimeMilliseconds = 25_000;
 
 export class ConsiliumProviderRegistry {
   private readonly adapters = new Map<ProviderIdentifier, ReviewerProviderAdapter>();
   private cachedStatuses: ProviderStatusReport[] = [];
-  private cachedStatusesTimestamp = 0;
   private refresh?: Promise<ProviderStatusReport[]>;
   private activeReviews = 0;
 
@@ -66,44 +65,66 @@ export class ConsiliumProviderRegistry {
     return this.stateStore;
   }
 
-  public getCachedStatuses(): ProviderStatusReport[] {
-    return this.cachedStatuses;
+  private async checkProvider(adapter: ReviewerProviderAdapter): Promise<ProviderStatusReport> {
+    try {
+      const report = await adapter.detectStatus();
+      return { ...report, statusMessage: clean(report.statusMessage) };
+    } catch {
+      return {
+        provider: adapter.provider, displayName: adapter.displayName, availabilityStatus: "error",
+        executablePath: null, executionBridge: "unavailable", wslDistributionName: null,
+        versionText: null, configuredDefaultModel: null, statusMessage: "CLI diagnostics failed.",
+        installHintCommand: "", models: [],
+      };
+    }
   }
 
-  public async listProviderStatuses(forceRefresh = false): Promise<ProviderStatusReport[]> {
-    if (this.refresh) return this.refresh;
-    if (!forceRefresh && Date.now() - this.cachedStatusesTimestamp < statusLifetimeMilliseconds) {
-      return this.cachedStatuses;
-    }
-    this.refresh = Promise.all(Array.from(this.adapters.values(), async (adapter): Promise<ProviderStatusReport> => {
-      try {
-        const report = await adapter.detectStatus();
-        return { ...report, statusMessage: clean(report.statusMessage) };
-      } catch {
+  public async listProviderStatuses(checkOnline = false): Promise<ProviderStatusReport[]> {
+    const settings = this.stateStore.loadState();
+    // Открытие панели и запросы модели читают только кэш и локальные каталоги.
+    if (!checkOnline) {
+      return Array.from(this.adapters.values(), (adapter) => {
+        const restricted = settings.providerRestrictions[adapter.provider];
+        const cached = this.cachedStatuses.find((report) => report.provider === adapter.provider);
+        if (cached && (isSelectionBlocked(cached) ? providerStatusLabel(cached) : undefined) === restricted) return cached;
         return {
-          provider: adapter.provider, displayName: adapter.displayName, availabilityStatus: "error",
+          provider: adapter.provider, displayName: adapter.displayName, availabilityStatus: restricted ?? "unchecked",
           executablePath: null, executionBridge: "unavailable", wslDistributionName: null,
-          versionText: null, configuredDefaultModel: null, statusMessage: "CLI diagnostics failed.",
-          installHintCommand: "", models: [],
+          versionText: null, statusMessage: restricted ? "Last check indicated restricted access." : "No online check yet.",
+          installHintCommand: "", ...(adapter.localCatalog?.() ?? { models: [], configuredDefaultModel: null }),
         };
-      }
-    })).then((reports) => {
+      });
+    }
+    if (this.refresh) return this.refresh;
+    this.refresh = guardNetworkOperation(settings.requiredVpnInterface, () =>
+      Promise.all(Array.from(this.adapters.values(), (adapter) => this.checkProvider(adapter)))
+    ).then(async (reports) => {
+      // Локальная панель и MCP работают в разных процессах. Не записываем ответы CLI и данные аккаунта.
+      await this.stateStore.updateState((current) => {
+        for (const report of reports) {
+          const label = providerStatusLabel(report);
+          if (label === "authentication_required" || label === "regionalRestriction") {
+            current.providerRestrictions[report.provider] = label;
+          } else if (label === "ready") delete current.providerRestrictions[report.provider];
+        }
+        return current;
+      });
       this.cachedStatuses = reports;
-      this.cachedStatusesTimestamp = Date.now();
-      return reports;
+      return this.listProviderStatuses();
     }).finally(() => { this.refresh = undefined; });
     return this.refresh;
   }
 
   public async savePanelSelection(selection: PanelSelection) {
-    const reports = this.cachedStatuses.length ? this.cachedStatuses : await this.listProviderStatuses();
     return this.stateStore.updateState((current) => {
       // Не мешаем сохранять другие настройки, если доступ потерял уже выбранный участник.
-      for (const report of reports) {
-        const matches = (reviewer: ReviewerSelection) => reviewer.provider === report.provider;
+      for (const adapter of this.adapters.values()) {
+        const restriction = current.providerRestrictions[adapter.provider];
+        if (!restriction) continue;
+        const matches = (reviewer: ReviewerSelection) => reviewer.provider === adapter.provider;
         if ((matches(selection.activeReviewer) && !matches(current.activeReviewer)) ||
             (selection.councilReviewers.some(matches) && !current.councilReviewers.some(matches))) {
-          assertSelectable(report);
+          throwUnavailable(adapter.displayName, restriction);
         }
       }
       return { ...current, ...selection };
@@ -114,14 +135,8 @@ export class ConsiliumProviderRegistry {
     const adapter = this.adapters.get(provider);
     if (!adapter) throw new Error("Unknown review provider.");
     if (this.refresh) await this.refresh;
-    const cached = this.cachedStatuses.find((report) => report.provider === provider);
-    if (cached && Date.now() - this.cachedStatusesTimestamp < statusLifetimeMilliseconds) {
-      assertSelectable(cached, language);
-      return;
-    }
-    // Вне панели проверяем только запрошенный CLI. Сбой диагностики не означает отказ во входе.
-    const report = await adapter.detectStatus().catch(() => cached);
-    if (report) assertSelectable(report, language);
+    const restriction = this.stateStore.loadState().providerRestrictions[provider];
+    if (restriction) throwUnavailable(adapter.displayName, restriction, language);
   }
 
   public async executeSingleReview(
@@ -213,54 +228,63 @@ export class ConsiliumProviderRegistry {
     if (this.activeReviews + targets.length > 3) throw new Error("Review capacity reached. Try again later.");
     this.activeReviews += targets.length;
     try {
-      await authorization.onDispatch?.(`${russian ? "Запускаю ревью" : "Starting review"}\n${recipients}`).catch(() => undefined);
-      signal.throwIfAborted();
-      const results = await Promise.all(prepared.map(async ({
-        adapter, target, selection, childRecursionEnvironment,
-      }): Promise<SingleReviewResult> => {
-        let result: SingleReviewResult;
-        try {
-          result = await adapter.executeReview({
-            requestedModel: selection.model, requestedEffort: selection.effort, mode,
-            promptText, redactedSecretsCount: redactionCount, workingDirectoryPath,
-            timeoutSeconds, childRecursionEnvironment, abortSignal: signal,
-          });
-        } catch (error) {
-          result = {
-            provider: target.provider, requestedModel: target.model, resolvedModel: selection.model,
-            effort: selection.effort, mode, succeeded: false, durationMilliseconds: Date.now() - startedAt,
-            redactedSecretsCount: redactionCount, responseText: "", diagnosticNotice: null,
-            errorMessage: error instanceof Error ? error.message : "CLI execution failed.",
-          };
-        }
-        result.requestedModel = target.model;
-        if (signal.aborted) {
-          result.succeeded = false;
-          result.responseText = "";
-          result.errorMessage = deadline.aborted ? "Review timed out." : "Review cancelled.";
-        }
-        if (result.succeeded && !result.tokenUsage) {
-          result.tokenUsage = { inputTokens, outputTokens: estimateTextTokens(result.responseText), source: "estimated" };
-        }
-        result.responseText = clean(result.responseText);
-        if (result.errorMessage) result.errorMessage = clean(result.errorMessage).slice(0, 2048);
-        if (result.diagnosticNotice) result.diagnosticNotice = clean(result.diagnosticNotice).slice(0, 512);
-        try {
-          await this.stateStore.appendHistoryEntry({
-            mode, workingDirectoryPath, provider: result.provider, requestedModel: target.model,
-            resolvedModel: result.reportedModel ?? result.resolvedModel, effort: result.effort,
-            durationMilliseconds: result.durationMilliseconds, succeeded: result.succeeded,
-            tokenUsage: result.tokenUsage,
-          });
-        } catch {
-          result.diagnosticNotice = "Review history could not be saved.";
-        }
-        return result;
-      }));
-      return {
-        mode, workingDirectoryPath, totalDurationMilliseconds: Date.now() - startedAt,
-        redactedSecretsCount: redactionCount, results,
-      };
+      const current = this.stateStore.loadState();
+      if (settings.requiredVpnInterface && current.requiredVpnInterface !== settings.requiredVpnInterface) {
+        throw new Error("VPN setting changed during approval. Request a new review.");
+      }
+      return await guardNetworkOperation(current.requiredVpnInterface, async () => {
+        await Promise.all(Array.from(recipientsToCheck, (provider) =>
+          this.checkReviewerAccess(provider, authorization.language ?? "ru")));
+        signal.throwIfAborted();
+        await authorization.onDispatch?.(`${russian ? "Запускаю ревью" : "Starting review"}\n${recipients}`).catch(() => undefined);
+        signal.throwIfAborted();
+        const results = await Promise.all(prepared.map(async ({
+          adapter, target, selection, childRecursionEnvironment,
+        }): Promise<SingleReviewResult> => {
+          let result: SingleReviewResult;
+          try {
+            result = await adapter.executeReview({
+              requestedModel: selection.model, requestedEffort: selection.effort, mode,
+              promptText, redactedSecretsCount: redactionCount, workingDirectoryPath,
+              timeoutSeconds, childRecursionEnvironment, abortSignal: signal,
+            });
+          } catch (error) {
+            result = {
+              provider: target.provider, requestedModel: target.model, resolvedModel: selection.model,
+              effort: selection.effort, mode, succeeded: false, durationMilliseconds: Date.now() - startedAt,
+              redactedSecretsCount: redactionCount, responseText: "", diagnosticNotice: null,
+              errorMessage: error instanceof Error ? error.message : "CLI execution failed.",
+            };
+          }
+          result.requestedModel = target.model;
+          if (signal.aborted) {
+            result.succeeded = false;
+            result.responseText = "";
+            result.errorMessage = deadline.aborted ? "Review timed out." : "Review cancelled.";
+          }
+          if (result.succeeded && !result.tokenUsage) {
+            result.tokenUsage = { inputTokens, outputTokens: estimateTextTokens(result.responseText), source: "estimated" };
+          }
+          result.responseText = clean(result.responseText);
+          if (result.errorMessage) result.errorMessage = clean(result.errorMessage).slice(0, 2048);
+          if (result.diagnosticNotice) result.diagnosticNotice = clean(result.diagnosticNotice).slice(0, 512);
+          try {
+            await this.stateStore.appendHistoryEntry({
+              mode, workingDirectoryPath, provider: result.provider, requestedModel: target.model,
+              resolvedModel: result.reportedModel ?? result.resolvedModel, effort: result.effort,
+              durationMilliseconds: result.durationMilliseconds, succeeded: result.succeeded,
+              tokenUsage: result.tokenUsage,
+            });
+          } catch {
+            result.diagnosticNotice = "Review history could not be saved.";
+          }
+          return result;
+        }));
+        return {
+          mode, workingDirectoryPath, totalDurationMilliseconds: Date.now() - startedAt,
+          redactedSecretsCount: redactionCount, results,
+        };
+      });
     } finally {
       this.activeReviews -= targets.length;
     }

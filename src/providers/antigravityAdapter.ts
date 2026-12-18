@@ -125,6 +125,10 @@ export class AntigravityProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "antigravity" as const;
   public readonly displayName = "Google Antigravity";
 
+  public localCatalog() {
+    return { models: REFERENCE_ANTIGRAVITY_MODELS, configuredDefaultModel: "gemini-4-neon-high" };
+  }
+
   public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
     if (!selection.model) throw new Error("Choose an explicit Antigravity model before review.");
     const fixed = /orchestrator|-(low|medium|high|xhigh|max)$/i.test(selection.model);

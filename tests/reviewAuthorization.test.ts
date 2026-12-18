@@ -139,7 +139,7 @@ it("rejects invalid councils before asking and isolates failed diagnostics and h
       expect((await session.call("run_council_review", { targets })).isError).toBe(true);
     }
     expect(session.prompts).toHaveLength(0);
-    const reports = await session.registry.listProviderStatuses();
+    const reports = await session.registry.listProviderStatuses(true);
     expect(reports.every((report) => report.availabilityStatus === "error")).toBe(true);
     vi.spyOn(session.state, "appendHistoryEntry").mockRejectedValue(new Error("Local disk failure"));
     await session.state.updateState((state) => ({

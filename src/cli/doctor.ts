@@ -5,16 +5,17 @@ import { ConsiliumStateStore } from "../server/stateStore.js";
  * Диагностика окружения (`consilium-mcp doctor`): проверяет установленные CLI,
  * мосты Windows<->WSL, статус авторизации, доступные модели и путь к state.json.
  */
-export async function runConsiliumDoctor(): Promise<number> {
+export async function runConsiliumDoctor(checkOnline = false): Promise<number> {
   const stateStore = new ConsiliumStateStore();
   const registry = new ConsiliumProviderRegistry(stateStore);
   const state = stateStore.loadState();
-  const reports = await registry.listProviderStatuses(true);
+  const reports = await registry.listProviderStatuses(checkOnline);
 
   process.stdout.write("Consilium MCP — Environment & Provider Diagnostics\n");
   process.stdout.write("==================================================\n");
   process.stdout.write(`Platform:   ${process.platform} (${process.arch}), Node ${process.version}\n`);
   process.stdout.write(`State file: ${stateStore.getStateFilePath()}\n`);
+  process.stdout.write(`VPN interface required: ${state.requiredVpnInterface || "off"}\n`);
   process.stdout.write(
     `Default:    ${state.selectionMode === "council" ? "Council Mode" : `${state.activeReviewer.provider} / ${state.activeReviewer.model || "(provider default)"} (${state.activeReviewer.effort || "default"})`}\n\n`,
   );
@@ -41,12 +42,16 @@ export async function runConsiliumDoctor(): Promise<number> {
     process.stdout.write(
       `  Models:     ${report.models.map((item) => item.slug).join(", ")}\n`,
     );
-    if (report.availabilityStatus !== "ready") {
+    if (report.availabilityStatus !== "ready" && report.installHintCommand) {
       process.stdout.write(`  Hint:       ${report.installHintCommand}\n`);
     }
     process.stdout.write("\n");
   }
 
+  if (!checkOnline) {
+    process.stdout.write("Local catalogs only. Use doctor --online to check providers.\n");
+    return 0;
+  }
   process.stdout.write(`Summary: ${readyCount}/${reports.length} review provider(s) ready.\n`);
   return readyCount > 0 ? 0 : 1;
 }

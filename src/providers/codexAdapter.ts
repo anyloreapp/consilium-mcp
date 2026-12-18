@@ -224,6 +224,13 @@ export class CodexProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "codex" as const;
   public readonly displayName = "OpenAI Codex / ChatGPT";
 
+  public localCatalog() {
+    const home = resolveCodexHomeDirectory();
+    const models = loadCodexModelsFromCache(home);
+    const { configuredModel } = readConfiguredCodexModelAndCliPath(home);
+    return { models, configuredDefaultModel: configuredModel ?? models[0]?.slug ?? null };
+  }
+
   public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
     const home = resolveCodexHomeDirectory();
     const { configuredModel } = readConfiguredCodexModelAndCliPath(home);

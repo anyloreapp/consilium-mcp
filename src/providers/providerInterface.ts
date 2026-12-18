@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runIsolatedProcess } from "../security/processRunner.js";
 import type {
+  ModelDescriptor,
   ProviderIdentifier,
   ProviderStatusReport,
   ReviewMode,
@@ -25,6 +26,7 @@ export interface ReviewerProviderAdapter {
   readonly provider: ProviderIdentifier;
   readonly displayName: string;
   resolveSelection(selection: ReviewerSelection): ReviewerSelection;
+  localCatalog?(): { models: ModelDescriptor[]; configuredDefaultModel: string | null };
   detectStatus(): Promise<ProviderStatusReport>;
   executeReview(input: ProviderReviewExecutionInput): Promise<SingleReviewResult>;
 }

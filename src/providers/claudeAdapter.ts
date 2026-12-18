@@ -125,6 +125,10 @@ export class ClaudeProviderAdapter implements ReviewerProviderAdapter {
   public readonly provider = "claude" as const;
   public readonly displayName = "Anthropic Claude Code";
 
+  public localCatalog() {
+    return { models: CLAUDE_MODELS_CATALOG, configuredDefaultModel: "sonnet" };
+  }
+
   public resolveSelection(selection: ReviewerSelection): ReviewerSelection {
     const requested = selection.model.toLowerCase();
     const descriptor = CLAUDE_MODELS_CATALOG.find((model) =>

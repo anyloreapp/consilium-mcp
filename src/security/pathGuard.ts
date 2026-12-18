@@ -23,6 +23,11 @@ function normalizeComparisonPath(rawPath: string): string {
   return rawPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+export function canonicalProjectPath(candidate: string): string {
+  // На локальном диске Windows только native раскрывает имена 8.3, а для UNC WSL он может вернуть UNKNOWN.
+  return windowsSubsystemDistribution(candidate) ? fs.realpathSync(candidate) : fs.realpathSync.native(candidate);
+}
+
 /**
  * Проверяет, что переданная рабочая директория существует и является конкретной папкой проекта,
  * а не корнем диска, системным каталогом ОС или всей домашней папкой пользователя.
@@ -34,15 +39,14 @@ export function validateWorkingDirectoryPath(candidateDirectoryPath: string, all
   }
 
   if (!path.isAbsolute(trimmedPath) || /[\r\n\0]/.test(trimmedPath)) throw new Error("Expected an absolute project path.");
-  // На Windows realpathSync.native возвращает UNKNOWN для доступных UNC-путей WSL.
-  const resolvedPath = fs.realpathSync(trimmedPath);
+  const resolvedPath = canonicalProjectPath(trimmedPath);
   const statistics = fs.statSync(resolvedPath);
   if (!statistics.isDirectory()) {
     throw new Error(`Working directory path is not a directory: ${resolvedPath}`);
   }
 
   const normalizedResolved = normalizeComparisonPath(resolvedPath);
-  const normalizedHome = normalizeComparisonPath(fs.realpathSync(os.homedir()));
+  const normalizedHome = normalizeComparisonPath(canonicalProjectPath(os.homedir()));
 
   if (normalizedResolved === normalizedHome) {
     throw new Error(
@@ -98,7 +102,7 @@ function isContained(directory: string, candidate: string): boolean {
 export function validateReviewFiles(directory: string, filePaths: string[]): string[] {
   return filePaths.map((filePath) => {
     if (!filePath.trim() || /[\r\n\0]/.test(filePath)) throw new Error("Invalid file path.");
-    const resolved = fs.realpathSync(path.resolve(directory, filePath));
+    const resolved = canonicalProjectPath(path.resolve(directory, filePath));
     if (!isContained(directory, resolved)) throw new Error("File outside review directory.");
     return path.relative(directory, resolved);
   });

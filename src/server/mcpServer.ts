@@ -18,6 +18,7 @@ import type {
   SingleReviewResult,
 } from "../types.js";
 import { ConsiliumStateStore } from "./stateStore.js";
+import { NetworkGuardError } from "../security/networkGuard.js";
 
 export const CONSILIUM_PANEL_RESOURCE_URI = "ui://consilium/panel.html";
 
@@ -99,7 +100,7 @@ export function createConsiliumMcpServer(
 
   const loadReviewState = (directory: string) => {
     try {
-      return stateStore.loadState(fs.realpathSync(directory.trim()));
+      return stateStore.loadState(directory.trim());
     } catch {
       // Сбой повторного чтения файла не должен превращать полученный ответ в ошибку.
       return undefined;
@@ -151,7 +152,7 @@ export function createConsiliumMcpServer(
         refresh: z
           .boolean()
           .optional()
-          .describe("Force refresh of installed CLI provider statuses and model lists."),
+          .describe("Local catalogs only. Use the panel button to check providers online."),
       },
       _meta: {
         ui: {
@@ -167,7 +168,7 @@ export function createConsiliumMcpServer(
       },
     },
     async (argumentsObject) => {
-      const providers = await registry.listProviderStatuses(Boolean(argumentsObject.refresh));
+      const providers = await registry.listProviderStatuses();
       const state = stateStore.loadState();
       const activeSummary =
         state.selectionMode === "council"
@@ -258,7 +259,7 @@ export function createConsiliumMcpServer(
         await createReviewAuthorization(server, extra),
       );
 
-      const providers = registry.getCachedStatuses();
+      const providers = await registry.listProviderStatuses();
       const state = loadReviewState(argumentsObject.workingDirectoryPath);
 
       return {
@@ -322,7 +323,7 @@ export function createConsiliumMcpServer(
         await createReviewAuthorization(server, extra),
       );
 
-      const providers = registry.getCachedStatuses();
+      const providers = await registry.listProviderStatuses();
       const state = loadReviewState(argumentsObject.workingDirectoryPath);
       const allFailed = councilResult.results.every((item) => !item.succeeded);
 
@@ -356,7 +357,7 @@ export function createConsiliumMcpServer(
       },
     },
     async (argumentsObject) => {
-      const providers = await registry.listProviderStatuses(Boolean(argumentsObject.refresh));
+      const providers = await registry.listProviderStatuses();
       const state = stateStore.loadState();
       return {
         content: [
@@ -420,14 +421,23 @@ export function createConsiliumMcpServer(
     {
       title: "Get Dashboard State",
       inputSchema: {
-        refresh: z.boolean().optional(),
+        checkOnline: z.boolean().optional(),
       },
       _meta: {
         ui: { visibility: ["app"] },
       },
     },
     async (argumentsObject) => {
-      const providers = await registry.listProviderStatuses(Boolean(argumentsObject.refresh));
+      let providers;
+      try {
+        providers = await registry.listProviderStatuses(argumentsObject.checkOnline === true);
+      } catch (error) {
+        if (!(error instanceof NetworkGuardError)) throw error;
+        return {
+          isError: true, content: [{ type: "text", text: error.message }],
+          structuredContent: { error: "vpnBlocked" },
+        };
+      }
       const state = stateStore.loadState();
       return {
         content: [{ type: "text", text: "ok" }],
@@ -447,7 +457,7 @@ export function createConsiliumMcpServer(
     },
     async (argumentsObject) => {
       const updatedState = await registry.savePanelSelection(argumentsObject);
-      const providers = registry.getCachedStatuses();
+      const providers = await registry.listProviderStatuses();
 
       return {
         content: [{ type: "text", text: "saved" }],

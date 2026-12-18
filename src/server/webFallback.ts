@@ -4,6 +4,7 @@ import http from "node:http";
 import { ConsiliumProviderRegistry, ReviewerUnavailableError } from "../providers/providerRegistry.js";
 import { loadBundledUiHtmlContent } from "./mcpServer.js";
 import { ConsiliumStateStore } from "./stateStore.js";
+import { availableNetworkInterfaces, NetworkGuardError } from "../security/networkGuard.js";
 
 /**
  * Опциональный локальный веб-сервер (только 127.0.0.1) для пользователей консольных CLI
@@ -71,7 +72,7 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
         const providers = await registry.listProviderStatuses(false);
         const state = stateStore.loadState();
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ viewType: "panel", providers, state }));
+        response.end(JSON.stringify({ viewType: "panel", providers, state, interfaces: availableNetworkInterfaces() }));
         return;
       }
 
@@ -79,7 +80,26 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
         const providers = await registry.listProviderStatuses(true);
         const state = stateStore.loadState();
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        response.end(JSON.stringify({ viewType: "panel", providers, state }));
+        response.end(JSON.stringify({ viewType: "panel", providers, state, interfaces: availableNetworkInterfaces() }));
+        return;
+      }
+
+      // Политика сети меняется только из локальной панели с проверкой сессии и Origin.
+      if (method === "POST" && urlPath === "/api/network") {
+        if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
+          response.writeHead(415).end();
+          return;
+        }
+        const body = await readJsonBody(request).catch(() => null);
+        const device = body && typeof body === "object" && "requiredVpnInterface" in body
+          ? body.requiredVpnInterface : undefined;
+        if (typeof device !== "string" || (device !== "" && !availableNetworkInterfaces().includes(device))) {
+          response.writeHead(400).end();
+          return;
+        }
+        const state = await stateStore.updateState((current) => ({ ...current, requiredVpnInterface: device }));
+        response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        response.end(JSON.stringify({ state }));
         return;
       }
 
@@ -94,7 +114,7 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
           return;
         }
         const updatedState = await registry.savePanelSelection(body.data);
-        const providers = registry.getCachedStatuses();
+        const providers = await registry.listProviderStatuses();
         response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         response.end(JSON.stringify({ viewType: "panel", providers, state: updatedState }));
         return;
@@ -103,6 +123,11 @@ export async function startLocalWebControlPanel(requestedPort = 4747): Promise<{
       response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
       response.end(JSON.stringify({ error: "Not found" }));
     } catch (serverError) {
+      if (serverError instanceof NetworkGuardError) {
+        response.writeHead(409, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: "vpnBlocked" }));
+        return;
+      }
       if (serverError instanceof ReviewerUnavailableError) {
         response.writeHead(409, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ error: serverError.message }));

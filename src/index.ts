@@ -11,7 +11,7 @@ function printCliUsage(): void {
       "Usage:",
       "  consilium-mcp serve          Start the MCP stdio server (default when no command is given)",
       "  consilium-mcp init           Auto-configure Antigravity, Codex/ChatGPT, and Claude",
-      "  consilium-mcp doctor         Diagnose installed review CLIs, WSL bridges, and models",
+      "  consilium-mcp doctor         Read local catalogs only. Add --online to check provider access",
       "  consilium-mcp ui [--port N]  Launch local web selector panel on 127.0.0.1 for terminal CLIs",
       "  consilium-mcp uninstall      Remove Consilium registrations from detected AI clients",
       "  consilium-mcp --help         Show this help message",
@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   }
 
   if (subcommand === "doctor") {
-    const exitCode = await runConsiliumDoctor();
+    const exitCode = await runConsiliumDoctor(commandArguments.includes("--online"));
     process.exitCode = exitCode;
     return;
   }

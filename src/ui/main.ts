@@ -9,6 +9,8 @@ import { isSelectionBlocked, providerStatusLabel, selectableReviewers } from "..
 import { translate, setLanguage } from "./translations.js";
 
 interface DashboardPayload {
+  error?: string;
+  interfaces?: string[];
   providers?: ProviderStatusReport[];
   state?: PersistedConsiliumState;
   result?: SingleReviewResult;
@@ -28,6 +30,7 @@ let selectedResult = 0;
 let revision = 0;
 let pendingSave = Promise.resolve();
 let saveStatus = "scanning";
+let networkSaving = false;
 
 function selectedTargets(): ReviewerSelection[] {
   if (!state) return [];
@@ -48,13 +51,15 @@ function status(key: string): void {
   saveStatus = key;
   const indicator = element("save-indicator");
   indicator.textContent = translate(key);
-  indicator.classList.toggle("error", ["failed", "saveFailed", "minimum"].includes(key));
+  indicator.classList.toggle("error", ["failed", "saveFailed", "minimum", "vpnBlocked"].includes(key));
+  element<HTMLButtonElement>("refresh-button").disabled = !state || networkSaving || ["saving", "scanning", "saveFailed"].includes(key);
+  select("vpn-interface").disabled = networkSaving || key === "scanning";
   const notice = selectionNotice();
   element("selection-notice").hidden = !notice;
   element("selection-notice").textContent = translate(notice);
   for (const identifier of ["run-now-button", "attach-pill-button"]) {
     element<HTMLButtonElement>(identifier).disabled = !state || !providers.length || Boolean(notice)
-      || ["saving", "saveFailed", "scanning", "failed"].includes(key);
+      || networkSaving || ["saving", "saveFailed", "scanning", "failed", "vpnBlocked"].includes(key);
   }
 }
 
@@ -65,14 +70,16 @@ function createText(tag: string, text: string, className = ""): HTMLElement {
   return item;
 }
 
-async function request(action: "state" | "save" | "refresh", selection?: Record<string, unknown>): Promise<DashboardPayload> {
+async function request(action: "state" | "save" | "refresh" | "network", selection?: Record<string, unknown>): Promise<DashboardPayload> {
   if (application) {
     const response = await application.callServerTool({
       name: action === "save" ? "app_save_selection" : "app_get_dashboard_state",
-      arguments: selection ?? { refresh: action === "refresh" },
+      arguments: selection ?? { checkOnline: action === "refresh" },
     });
-    if (response.isError || !(response.structuredContent as DashboardPayload | undefined)?.state) throw new Error("Missing state");
-    return response.structuredContent as DashboardPayload;
+    const payload = response.structuredContent as DashboardPayload | undefined;
+    if (payload?.error === "vpnBlocked") throw new Error("vpnBlocked");
+    if (response.isError || !payload?.state) throw new Error("Missing state");
+    return payload;
   }
   const response = await fetch("/api/" + action, {
     method: action === "state" ? "GET" : "POST",
@@ -82,7 +89,7 @@ async function request(action: "state" | "save" | "refresh", selection?: Record<
     },
     body: selection ? JSON.stringify(selection) : undefined,
   });
-  if (!response.ok) throw new Error("HTTP request failed");
+  if (!response.ok) throw new Error(action === "refresh" && response.status === 409 ? "vpnBlocked" : "HTTP request failed");
   const payload = await response.json() as DashboardPayload;
   if (!payload.state) throw new Error("Missing state");
   return payload;
@@ -252,7 +259,7 @@ function renderProviders(): void {
     appendReviewerControls(row, heading, report);
     const statusCell = row.insertCell();
     statusCell.id = "status-" + report.provider;
-    const tone = availability === "ready" ? "ready" : availability === "error" ? "error" : "warn";
+    const tone = availability === "ready" || availability === "error" || availability === "unchecked" ? availability : "warn";
     statusCell.append(createText("span", translate(label), "status " + tone));
     const action = row.insertCell();
     const toggle = document.createElement("button");
@@ -273,12 +280,16 @@ function renderProviders(): void {
     };
     const information = expansion.insertCell();
     information.colSpan = row.cells.length;
-    information.append(createText("p", translate("connection") + " · " + connection));
-    if (label === "regionalRestriction") {
+    if (report.executionBridge !== "unavailable") information.append(createText("p", translate("connection") + " · " + connection));
+    if (availability === "unchecked") {
+      information.append(createText("p", translate("offlineCatalog")));
+    } else if (label === "regionalRestriction") {
       information.append(createText("p", translate("regionalExplanation")));
-      const details = document.createElement("details");
-      details.append(createText("summary", translate("original")), createText("p", report.statusMessage));
-      information.append(details);
+      if (report.executionBridge !== "unavailable") {
+        const details = document.createElement("details");
+        details.append(createText("summary", translate("original")), createText("p", report.statusMessage));
+        information.append(details);
+      }
     } else {
       information.append(createText("p", availability === "ready" && report.versionText
         ? report.versionText : availability === "authentication_required" ? translate("login") : report.statusMessage));
@@ -313,6 +324,41 @@ function renderResults(): void {
     createText("pre", result.responseText || result.errorMessage || translate("failed")));
 }
 
+function renderNetwork(interfaces?: string[]): void {
+  if (!state) return;
+  const required = state.requiredVpnInterface || "";
+  element("network-summary").textContent = required ? "VPN · " + required : translate("optionalVpn");
+  element("network-local").hidden = !application;
+  if (application || !interfaces) return;
+  const control = select("vpn-interface");
+  const devices = new Set(interfaces);
+  if (required) devices.add(required);
+  control.replaceChildren(new Option(translate("optionalVpn"), ""),
+    ...Array.from(devices, (device) => new Option(device, device)));
+  control.value = required;
+  element("network-selector").hidden = false;
+}
+
+async function changeNetwork(): Promise<void> {
+  if (application || !state || networkSaving) return;
+  const control = select("vpn-interface");
+  networkSaving = true;
+  status("saving");
+  try {
+    await pendingSave;
+    const payload = await request("network", { requiredVpnInterface: control.value });
+    state.requiredVpnInterface = payload.state!.requiredVpnInterface;
+    renderNetwork();
+    status("saved");
+  } catch {
+    control.value = state.requiredVpnInterface;
+    status("saveFailed");
+  } finally {
+    networkSaving = false;
+    status(saveStatus);
+  }
+}
+
 function render(payload?: DashboardPayload): void {
   if (payload?.providers?.length) providers = payload.providers;
   if (payload?.state) {
@@ -324,6 +370,7 @@ function render(payload?: DashboardPayload): void {
     selectedResult = 0;
   }
   renderSelectors();
+  renderNetwork(payload?.interfaces);
   renderResults();
   const history = element("history-list");
   history.replaceChildren();
@@ -351,8 +398,8 @@ async function refresh(initial = false): Promise<void> {
     if (results.length && state && payload.state) payload.state.recentHistory = state.recentHistory;
     render(payload);
     status("synced");
-  } catch {
-    if (previous === revision) status("failed");
+  } catch (error) {
+    if (previous === revision) status(error instanceof Error && error.message === "vpnBlocked" ? "vpnBlocked" : "failed");
   }
 }
 
@@ -376,6 +423,7 @@ async function bootstrap(): Promise<void> {
   setLanguage();
   document.documentElement.classList.toggle("light", matchMedia("(prefers-color-scheme: light)").matches);
   element("refresh-button").onclick = () => void refresh();
+  select("vpn-interface").onchange = () => void changeNetwork();
   for (const mode of ["single", "council"] as const) {
     element("tab-" + mode).onclick = () => {
       if (!state) return;
